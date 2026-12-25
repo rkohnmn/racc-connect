@@ -20,6 +20,9 @@ mod macos;
 mod macos_bounded_log;
 #[cfg(target_os = "macos")]
 mod macos_host_policy;
+#[cfg(all(test, not(target_os = "macos")))]
+#[path = "macos/hosting.rs"]
+mod macos_hosting_tests;
 #[cfg(any(target_os = "macos", test))]
 mod macos_system_metrics;
 #[cfg(windows)]

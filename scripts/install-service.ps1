@@ -71,6 +71,10 @@ if (-not $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Adm
     throw 'Install requires an elevated PowerShell terminal. Re-run PowerShell as Administrator.'
 }
 
+if (-not [System.Diagnostics.EventLog]::SourceExists($serviceName)) {
+    New-EventLog -LogName Application -Source $serviceName
+}
+
 if ($null -eq $existingService) {
     New-Service -Name $serviceName `
         -BinaryPathName $quotedImagePath `

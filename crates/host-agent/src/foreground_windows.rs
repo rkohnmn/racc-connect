@@ -895,7 +895,9 @@ fn send_periodic_stats(runner: &mut ForegroundHost) {
         // only available unknown sentinel until a pair of samples is available.
         host_cpu_pct_x10,
         process_cpu_pct_x10,
-        capture_backend: if runner.capture_running {
+        capture_backend: if runner.capture_running && runner.capture.uses_graphics_capture() {
+            CaptureBackend::Wgc
+        } else if runner.capture_running {
             CaptureBackend::Dxgi
         } else {
             CaptureBackend::Unknown

@@ -1,6 +1,6 @@
 //! Windows named-pipe transport for bounded host-agent local IPC.
 //!
-//! The pipe accepts only local interactive users, administrators, and SYSTEM;
+//! The pipe accepts only its local owner, administrators, and SYSTEM;
 //! remote pipe clients are rejected by the kernel. Message parsing and bounds
 //! are enforced by the platform-neutral core IPC module.
 
@@ -299,7 +299,7 @@ pub const LOCAL_IPC_PIPE: &str = r"\\.\pipe\racc-connect-host";
 const PIPE_TRANSFER_TIMEOUT: Duration = Duration::from_secs(5);
 const PIPE_BUFFER_BYTES: u32 = 4096;
 const PIPE_POLL_MS: u32 = 100;
-const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)";
+const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)";
 
 /// Maximum number of simultaneous app and pending-subscription pipe clients.
 pub const MAX_LOCAL_IPC_CLIENTS: usize = 4;
@@ -1030,7 +1030,7 @@ mod tests {
     fn pipe_acl_and_modes_are_local_and_restrictive() {
         assert_eq!(
             local_pipe_security_descriptor_sddl(),
-            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)"
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)"
         );
         let mode =
             PIPE_TYPE_BYTE.0 | PIPE_READMODE_BYTE.0 | PIPE_WAIT.0 | PIPE_REJECT_REMOTE_CLIENTS.0;

@@ -3917,6 +3917,7 @@ fn friendly(value: &str) -> String {
         "H264" => "H.264".into(),
         "MacOs" => "macOS".into(),
         "Dxgi" => "DXGI".into(),
+        "Wgc" => "WGC (interactive only)".into(),
         "MediaFoundationHw" => "Media Foundation · HW".into(),
         "MediaFoundationHardwareMft" => "Media Foundation · HW MFT".into(),
         "MediaFoundationSynchronousMft" => "Media Foundation · Sync".into(),

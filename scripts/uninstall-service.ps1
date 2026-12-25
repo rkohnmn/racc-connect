@@ -42,7 +42,14 @@ if (-not $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Adm
     throw 'Uninstall requires an elevated PowerShell terminal. Re-run PowerShell as Administrator.'
 }
 
+function Remove-RaccEventSource {
+    if ([System.Diagnostics.EventLog]::LogNameFromSourceName($serviceName, '.') -eq 'Application') {
+        Remove-EventLog -Source $serviceName
+    }
+}
+
 if ($null -eq $existingService) {
+    Remove-RaccEventSource
     Write-Host "Service '$serviceName' is already absent; nothing to remove."
     exit 0
 }
@@ -54,6 +61,7 @@ if ($existingService.State -ne 'Stopped') {
         Start-Sleep -Milliseconds 250
         $existingService = Get-CimInstance -ClassName Win32_Service -Filter "Name='$serviceName'" -ErrorAction SilentlyContinue
         if ($null -eq $existingService) {
+            Remove-RaccEventSource
             Write-Host "Service '$serviceName' disappeared while stopping; removal is complete."
             exit 0
         }
@@ -73,5 +81,6 @@ if ($LASTEXITCODE -ne 0) {
     }
 }
 
+Remove-RaccEventSource
 Write-Host "Service '$serviceName' has been removed. SCM may finish deleting it after open handles close."
 

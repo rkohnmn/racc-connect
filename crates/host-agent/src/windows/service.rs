@@ -41,7 +41,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-const SERVICE_NAME: &str = "RaccHostAgent";
+const SERVICE_NAME: &str = "RaccConnectHost";
 const SERVICE_EVENT_QUEUE_CAPACITY: usize = 64;
 const SERVICE_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const SESSION_RECONCILE_INTERVAL: Duration = Duration::from_secs(2);
@@ -141,8 +141,11 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
     let result = std::panic::catch_unwind(run_service_main);
     match result {
         Ok(Ok(())) => {}
-        Ok(Err(error)) => service_debug(&format!("service adapter failed: {error}")),
-        Err(_) => service_debug("service adapter panicked; caught at the FFI boundary"),
+        Ok(Err(error)) => {
+            service_event("Service adapter failed", true);
+            service_debug(&format!("service adapter failed: {error}"));
+        }
+        Err(_) => service_event("Service panic caught at the adapter boundary", true),
     }
 }
 
@@ -173,6 +176,7 @@ fn run_service_main() -> Result<(), Box<dyn Error>> {
         0,
     )?;
 
+    service_event("Service running", false);
     let started_at = Instant::now();
     let mut supervisor = Supervisor::new();
     let mut helper: Option<HelperProcess> = None;
@@ -269,6 +273,7 @@ fn run_service_main() -> Result<(), Box<dyn Error>> {
     if let Some(mut child) = helper.take() {
         child.stop();
     }
+    service_event("Service stopped", false);
     report_service_status(status_handle, SERVICE_STOPPED, 0, 0)?;
     Ok(())
 }
@@ -355,6 +360,7 @@ fn apply_actions(
                     *helper = Some(child);
                 }
                 Err(error) => {
+                    service_event("Interactive helper startup failed", true);
                     service_debug(&format!("could not start capture helper: {error}"));
                     actions.extend(supervisor.handle(
                         elapsed_ms(started_at),
@@ -435,9 +441,40 @@ fn log_supervisor_event(log: SupervisorLog) {
     service_debug(&format!("supervisor: {log:?}"));
 }
 
+// Only fixed lifecycle messages go to the OS-managed Application log.
+// Never report a peer, input, clipboard, display title or driver error text.
+fn service_event(message: &'static str, failed: bool) {
+    use ::windows::Win32::System::EventLog::{
+        DeregisterEventSource, RegisterEventSourceW, ReportEventW, EVENTLOG_ERROR_TYPE,
+        EVENTLOG_INFORMATION_TYPE,
+    };
+    let source = wide_null(SERVICE_NAME);
+    let message = wide_null(message);
+    let kind = if failed {
+        EVENTLOG_ERROR_TYPE
+    } else {
+        EVENTLOG_INFORMATION_TYPE
+    };
+    // SAFETY: Both strings stay NUL-terminated and live throughout these synchronous
+    // calls. The registration handle is released exactly once. No SID or data buffer.
+    unsafe {
+        if let Ok(handle) = RegisterEventSourceW(PCWSTR::null(), PCWSTR(source.as_ptr())) {
+            let _ = ReportEventW(
+                handle,
+                kind,
+                0,
+                1,
+                None,
+                0,
+                Some(&[PCWSTR(message.as_ptr())]),
+                None,
+            );
+            let _ = DeregisterEventSource(handle);
+        }
+    }
+}
+
 fn service_debug(message: &str) {
-    // OutputDebugString is intentionally the only current service diagnostic sink.
-    // Durable rotating logs and Event Log registration remain an M6 integration gap.
     let message = wide_null(&format!("racc-host-agent: {message}"));
     // SAFETY: `message` is NUL-terminated and remains live for the synchronous call.
     unsafe {
