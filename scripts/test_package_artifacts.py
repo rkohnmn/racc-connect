@@ -13,6 +13,23 @@ from package_artifacts import ROOT, WINDOWS_SCRIPTS
 
 
 class PackageManifestTests(unittest.TestCase):
+    def test_service_and_installers_use_one_registration_name(self):
+        service = (ROOT / "crates/host-agent/src/windows/service.rs").read_text(encoding="utf-8")
+        name = re.search(r'const SERVICE_NAME: &str = "([^"]+)";', service)
+        self.assertIsNotNone(name)
+        for relative in ("scripts/install-service.ps1", "scripts/uninstall-service.ps1"):
+            with self.subTest(script=relative):
+                script = (ROOT / relative).read_text(encoding="utf-8")
+                self.assertIn(f"$serviceName = '{name[1]}'", script)
+        installer = (ROOT / "packaging/windows/racc-connect.iss").read_text(encoding="utf-8")
+        self.assertIn(f"Start-Service -Name {name[1]} ", installer)
+        setup = (ROOT / "setup-windows.ps1").read_text(encoding="utf-8")
+        self.assertIn(f"Get-Service -Name '{name[1]}'", setup)
+
+    def test_private_acceptance_guides_ship_with_both_packages(self):
+        for name in ("PRIVATE_RELEASE", "HARDWARE", "RELEASE_WINDOWS", "RELEASE_MAC"):
+            self.assertIn(f"docs/{name}.md", artifacts.DOCS)
+
     def test_windows_installer_uninstall_helpers_are_in_portable_stage(self):
         installer = (ROOT / "packaging/windows/racc-connect.iss").read_text(encoding="utf-8")
         uninstall_section = installer.split("[UninstallRun]", 1)[1].split("[", 1)[0]
