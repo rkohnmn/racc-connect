@@ -424,6 +424,7 @@ struct App {
     range: u8,
     core: AppBackend,
     local_host_worker: Option<LocalHostWorker>,
+    hosting_pending: Option<bool>,
     frame_source: Arc<dyn FrameSource>,
     model: ViewModel,
     hidden_to_tray: bool,
@@ -685,6 +686,7 @@ impl App {
             range: 15,
             core,
             local_host_worker,
+            hosting_pending: None,
             show_requests,
             frame_source,
             model,
@@ -1269,12 +1271,22 @@ impl App {
             );
             return;
         }
+        let toggle = match &command {
+            LocalHostCommand::SetHostingEnabled(_) if self.hosting_pending.is_some() => return,
+            LocalHostCommand::SetHostingEnabled(value) => Some(*value),
+            _ => None,
+        };
         match self
             .local_host_worker
             .as_ref()
             .map(|worker| worker.send(command))
         {
-            Some(Ok(())) => self.model.notification = None,
+            Some(Ok(())) => {
+                if toggle.is_some() {
+                    self.hosting_pending = toggle;
+                }
+                self.model.notification = None;
+            }
             Some(Err(error)) => self.model.notification = Some(error.to_owned()),
             None => {
                 self.model.notification =
@@ -1310,7 +1322,10 @@ impl App {
                 LocalHostEvent::PendingEvent(event) => {
                     self.model.apply_local_host_pending_event(event);
                 }
-                LocalHostEvent::CommandFinished { result, .. } => {
+                LocalHostEvent::CommandFinished { command, result } => {
+                    if matches!(command, LocalHostCommand::SetHostingEnabled(_)) {
+                        self.hosting_pending = None;
+                    }
                     self.model.notification = Some(match result {
                         Ok(message) | Err(message) => message,
                     });
@@ -1849,6 +1864,7 @@ impl App {
         let preferences = matches!(self.model.page, Page::Home | Page::Settings).then(|| {
             hash_dependency(&(
                 keys.device_sidebar,
+                self.hosting_pending,
                 &self.settings.capture_release_hotkey,
                 self.settings.clipboard_enabled,
                 self.settings.swap_ctrl_command,
@@ -3069,15 +3085,19 @@ impl App {
         );
 
         let hosting_action = if host_controls {
-            self.model
-                .local_host_connected
-                .then_some(Message::LocalHostAction(
-                    LocalHostCommand::SetHostingEnabled(!hosting),
-                ))
+            (self.model.local_host_connected && self.hosting_pending.is_none()).then_some(
+                Message::LocalHostAction(LocalHostCommand::SetHostingEnabled(!hosting)),
+            )
         } else {
             Some(Message::Action(UserAction::SetHosting(!hosting)))
         };
-        let hosting_label = if host_controls && !self.model.local_host_connected {
+        let hosting_label = if let Some(enabling) = self.hosting_pending {
+            if enabling {
+                "Starting..."
+            } else {
+                "Stopping..."
+            }
+        } else if host_controls && !self.model.local_host_connected {
             "Agent offline"
         } else if hosting {
             "Turn off"

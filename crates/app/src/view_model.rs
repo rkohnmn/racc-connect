@@ -394,6 +394,14 @@ impl ViewModel {
             self.stream_dimensions = Some((width, height));
         }
         self.core = snapshot;
+        // Viewer snapshots describe the remote session. Only local IPC can
+        // confirm the listening state of this computer.
+        if self.local_host_controls_available {
+            self.core.hosting_enabled = self
+                .local_host_status
+                .as_ref()
+                .is_some_and(|s| s.hosting_enabled);
+        }
     }
 
     /// Applies one metadata event from the core. Video pixels are never consumed here.
@@ -892,6 +900,9 @@ mod tests {
             error: None,
         });
         assert!(state.local_host_connected);
+        let mut remote = state.core.clone();
+        remote.hosting_enabled = true;
+        state.apply_snapshot(remote);
         assert!(!state.core.hosting_enabled);
         assert_eq!(
             state

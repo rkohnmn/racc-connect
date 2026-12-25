@@ -157,7 +157,7 @@ struct PlatformRequester;
 
 type LocalHostClient = racc_core::ipc::IpcClient<Box<dyn IpcTransport + Send>>;
 
-fn connect_local_host_client() -> Result<LocalHostClient, String> {
+fn connect_local_host_client(_subscription: bool) -> Result<LocalHostClient, String> {
     #[cfg(target_os = "windows")]
     {
         let client =
@@ -170,9 +170,16 @@ fn connect_local_host_client() -> Result<LocalHostClient, String> {
     {
         let client =
             crate::macos_host_ipc::connect_local_host_agent().map_err(describe_local_error)?;
-        Ok(racc_core::ipc::IpcClient::new(Box::new(
-            client.into_inner(),
-        )))
+        let socket = client.into_inner();
+        if !_subscription {
+            socket
+                .set_read_timeout(Some(Duration::from_secs(20)))
+                .map_err(describe_local_error)?;
+        }
+        socket
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .map_err(describe_local_error)?;
+        Ok(racc_core::ipc::IpcClient::new(Box::new(socket)))
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
@@ -182,7 +189,7 @@ fn connect_local_host_client() -> Result<LocalHostClient, String> {
 
 impl LocalHostRequester for PlatformRequester {
     fn request(&mut self, request: IpcRequest) -> Result<IpcResponse, String> {
-        connect_local_host_client()?
+        connect_local_host_client(false)?
             .request(request)
             .map_err(|error| error.to_string())
     }
@@ -212,8 +219,16 @@ fn run_worker(
         match commands.recv_timeout(wait) {
             Ok(command) => {
                 let result = run_command(requester.as_mut(), &command);
-                let _ = events.try_send(LocalHostEvent::CommandFinished { command, result });
-                publish_snapshot(requester.as_mut(), &events);
+                // Backpressure belongs on this worker. Never drop the snapshot
+                // or completion that releases the in-flight toggle in the UI.
+                let snapshot = current_snapshot(requester.as_mut());
+                if events.send(LocalHostEvent::Snapshot(snapshot)).is_err()
+                    || events
+                        .send(LocalHostEvent::CommandFinished { command, result })
+                        .is_err()
+                {
+                    return;
+                }
                 next_refresh = Instant::now() + REFRESH_INTERVAL;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -233,7 +248,7 @@ fn run_pending_subscription(events: SyncSender<LocalHostEvent>) {
 }
 
 fn run_pending_subscription_connection(events: &SyncSender<LocalHostEvent>) -> Result<(), String> {
-    let mut client = connect_local_host_client()?;
+    let mut client = connect_local_host_client(true)?;
     let pending = match client.request(IpcRequest::SubscribePending) {
         Ok(IpcResponse::PendingSnapshot { peers }) => peers,
         Ok(response) => return Err(unexpected_response("pending approvals", response)),
@@ -251,11 +266,14 @@ fn run_pending_subscription_connection(events: &SyncSender<LocalHostEvent>) -> R
 }
 
 fn publish_snapshot(requester: &mut dyn LocalHostRequester, events: &SyncSender<LocalHostEvent>) {
-    let snapshot = refresh_snapshot(requester).unwrap_or_else(|error| LocalHostSnapshot {
+    let _ = events.try_send(LocalHostEvent::Snapshot(current_snapshot(requester)));
+}
+
+fn current_snapshot(requester: &mut dyn LocalHostRequester) -> LocalHostSnapshot {
+    refresh_snapshot(requester).unwrap_or_else(|error| LocalHostSnapshot {
         error: Some(error),
         ..LocalHostSnapshot::default()
-    });
-    let _ = events.try_send(LocalHostEvent::Snapshot(snapshot));
+    })
 }
 
 fn refresh_snapshot(requester: &mut dyn LocalHostRequester) -> Result<LocalHostSnapshot, String> {
