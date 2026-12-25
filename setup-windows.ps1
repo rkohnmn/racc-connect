@@ -115,7 +115,9 @@ if (-not (Test-Path -LiteralPath $vsDevCmd)) {
 Push-Location $repoRoot
 try {
     Write-Host 'Building the pinned Rust release and portable package ...'
-    $powershellExe = Join-Path $PSHOME 'powershell.exe'
+    $powershellExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    & cargo.exe fetch --locked
+    if ($LASTEXITCODE -ne 0) { throw 'Could not fetch dependencies for offline notice verification.' }
     $buildCommand = 'call "{0}" -arch=x64 -host_arch=x64 >nul && "{1}" -NoLogo -NoProfile -ExecutionPolicy Bypass -File "{2}"' -f $vsDevCmd, $powershellExe, $buildRelease
     & $env:ComSpec /d /s /c $buildCommand
     if ($LASTEXITCODE -ne 0) {
@@ -159,7 +161,12 @@ try {
     }
 
     # This install replaces the app build and restarts its host service.
-    Get-Process -Name 'racc-app' -ErrorAction SilentlyContinue | Stop-Process -Force
+    $hash = (Get-FileHash -LiteralPath $installerPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $record = (Get-Content -LiteralPath "$installerPath.sha256" -Raw).TrimEnd()
+    if ($record -cne "$hash  $([IO.Path]::GetFileName($installerPath))") { throw 'Installer checksum mismatch.' }
+    if (Get-Process -Name 'racc-app' -ErrorAction SilentlyContinue) {
+        throw 'Quit Racc Connect from the tray, then rerun setup to upgrade safely.'
+    }
     $oldService = Get-Service -Name 'RaccConnectHost' -ErrorAction SilentlyContinue
     if ($oldService -and $oldService.Status -ne 'Stopped') {
         Stop-Service -Name 'RaccConnectHost' -Force
@@ -190,7 +197,7 @@ try {
     if (-not (Test-Path -LiteralPath $installedApp -PathType Leaf)) {
         throw "The installer completed but the app executable is missing: $installedApp"
     }
-    Start-Process -FilePath $installedApp
+    Write-Host 'Launch Racc Connect from the Start menu in your normal user session.'
 
     $tailscale = Get-Command tailscale.exe -ErrorAction SilentlyContinue
     if (-not $tailscale) {
@@ -199,10 +206,10 @@ try {
             (Join-Path $programFilesX86 'Tailscale\tailscale.exe')
         )
         $tailscalePath = $tailscaleCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-        if ($tailscalePath) { $tailscale = Get-Item -LiteralPath $tailscalePath }
+        if ($tailscalePath) { $tailscale = Get-Command $tailscalePath }
     }
     if ($tailscale) {
-        & $tailscale.Source status
+        & $tailscale.Path status
         if ($LASTEXITCODE -ne 0) {
             Write-Warning 'Tailscale is installed but did not report a healthy status. The setup script did not change it.'
         }
@@ -211,7 +218,7 @@ try {
     }
 
     Write-Host ''
-    Write-Host 'Windows setup finished. App is installed and launched; host service is running.'
+    Write-Host 'Windows setup finished. App is installed; host service is running.'
     Write-Host 'Review the host approval prompt in the app and follow docs/HARDWARE.md for real-device tests.'
 } finally {
     Pop-Location

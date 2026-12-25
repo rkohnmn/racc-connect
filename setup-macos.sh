@@ -64,6 +64,7 @@ rustup target add x86_64-apple-darwin --toolchain "$TOOLCHAIN"
 
 cd "$ROOT"
 echo "Building the Intel macOS app bundle for macOS $MACOS_VERSION ..."
+cargo fetch --locked
 bash scripts/build-macos-app.sh
 
 BUILT_APP="$ROOT/dist/Racc Connect.app"
@@ -94,12 +95,40 @@ fi
 APP_AUTOSTART_WAS_ENABLED=false
 if [[ -f "$APP_AUTOSTART_PLIST" ]]; then APP_AUTOSTART_WAS_ENABLED=true; fi
 
-# Stop previous per-user jobs before replacing their app bundle.
+# Keep the old bundle and exact LaunchAgents until the replacement is running.
+STAGE="$(mktemp -d "$INSTALL_DIR/.racc-install.XXXXXXXX")"
+HOST_PLIST="$HOME/Library/LaunchAgents/com.racc.connect.host-agent.plist"
+if [[ -L "$HOST_PLIST" ]]; then echo 'Refusing a linked host plist.' >&2; exit 1; fi
+ditto "$BUILT_APP" "$STAGE/new.app"
+codesign --verify --deep --strict "$STAGE/new.app"
+for plist in "$APP_AUTOSTART_PLIST" "$HOST_PLIST"; do
+  if [[ -f "$plist" ]]; then cp -p "$plist" "$STAGE/"; fi
+done
+rollback_install() {
+  result=$?
+  trap - EXIT
+  set +e
+  echo "Setup failed. Restoring previous files. Recovery directory: $STAGE" >&2
+  bash scripts/install-launch-agents.sh --disable
+  if [[ ! -e "$STAGE/new.app" && -d "$INSTALL_APP" ]]; then
+    mv "$INSTALL_APP" "$STAGE/failed.app"
+  fi
+  if [[ -d "$STAGE/previous.app" && ! -e "$INSTALL_APP" ]]; then
+    mv "$STAGE/previous.app" "$INSTALL_APP"
+  fi
+  for plist in "$STAGE"/*.plist; do
+    [[ -f "$plist" ]] || continue
+    cp -p "$plist" "$HOME/Library/LaunchAgents/"
+    launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/$(basename "$plist")"
+  done
+  exit "$result"
+}
+trap rollback_install EXIT
 bash scripts/install-launch-agents.sh --disable
 if [[ -e "$INSTALL_APP" ]]; then
-  rm -rf "$INSTALL_APP"
+  mv "$INSTALL_APP" "$STAGE/previous.app"
 fi
-ditto "$BUILT_APP" "$INSTALL_APP"
+mv "$STAGE/new.app" "$INSTALL_APP"
 
 APP_EXECUTABLE="$INSTALL_APP/Contents/MacOS/racc-app"
 HOST_EXECUTABLE="$INSTALL_APP/Contents/MacOS/racc-host-agent"
@@ -108,7 +137,9 @@ if [[ "$APP_AUTOSTART_WAS_ENABLED" == true ]]; then
 else
   bash scripts/install-launch-agents.sh --host-only "$HOST_EXECUTABLE"
 fi
-open -a "$INSTALL_APP"
+open "$INSTALL_APP"
+trap - EXIT
+rm -rf "$STAGE"
 
 echo
 echo "macOS setup finished."

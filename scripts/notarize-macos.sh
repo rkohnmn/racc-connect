@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 # Notarize an app bundle and create a DMG. Run manually on macOS with owner-owned credentials.
 set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
