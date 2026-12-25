@@ -8,6 +8,11 @@ yanked = "warn"
 allow = ["MIT", "Apache-2.0", "BSL-1.0", "CC0-1.0", "ISC", "Unicode-3.0", "Zlib"]
 confidence-threshold = 0.93
 private = { ignore = true }
+# Private three-machine build. Re-review both crates on any version change.
+exceptions = [
+    { crate = "openh264@=0.9.8", allow = ["BSD-2-Clause"] },
+    { crate = "openh264-sys2@=0.9.8", allow = ["BSD-2-Clause"] },
+]
 
 [bans]
 multiple-versions = "warn"
