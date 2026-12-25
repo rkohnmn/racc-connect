@@ -1,0 +1,61 @@
+name: Intel macOS release bundle
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to package
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Identify source and toolchain
+        run: |
+          git rev-parse HEAD
+          rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Build Intel app and host
+        run: |
+          cargo fetch --locked
+          bash scripts/build-macos-app.sh
+      - name: Verify packaged app on Intel macOS
+        working-directory: dist
+        shell: bash
+        run: |
+          set -euo pipefail
+          shasum -a 256 -c racc-connect-*-macos-x64-app.zip.sha256
+          dir="$(mktemp -d)"
+          ditto -x -k racc-connect-*-macos-x64-app.zip "$dir"
+          app="$dir/Racc Connect.app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          plutil -lint "$app/Contents/Info.plist"
+          test "$(plutil -extract LSMinimumSystemVersion raw "$app/Contents/Info.plist")" = 12.0
+          for name in racc-app racc-host-agent; do
+            exe="$app/Contents/MacOS/$name"
+            test -x "$exe"
+            test "$(lipo -archs "$exe")" = x86_64
+            xcrun vtool -show-build "$exe"
+            test "$(otool -l "$exe" | awk '$1 == "minos" {print $2}')" = 12.0
+            otool -L "$exe"
+            "$exe" --help
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-intel
+          if-no-files-found: error
+          path: |
+            dist/racc-connect-*-macos-x64-app.zip
+            dist/racc-connect-*-macos-x64-app.zip.sha256

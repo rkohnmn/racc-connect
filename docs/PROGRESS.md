@@ -714,3 +714,8 @@ M3b should implement viewer and host session lifecycle state machines using fake
 - Merged origin/main through ffe9d37 with the local release changes. Retained live peer revocation, heartbeat timeouts, the isolated pipe teardown regression, reversible hosting and the version-specific OpenH264 exceptions.
 - [TESTED-FAKE] The merged workspace passed 592 tests with 2 ignored. Formatting, strict workspace Clippy, packaging tests and repository hygiene passed. [COMPILE-ONLY] Intel Mac viewer Clippy passed.
 - The owner authorized publication of source and documentation on public main. The earlier private installer and ZIP remain local and predate this merge. Hardware acceptance remains pending.
+
+### Intel macOS prerelease packaging
+
+- Added a manually dispatched, read-only GitHub Actions build for an existing release tag. It checks the extracted app, host, architecture, deployment target, ad-hoc signature and checksum before uploading the bundle for review.
+- The owner requested public Windows and Intel Mac packages for v0.1.0-rc.1. Hardware acceptance remains pending.
