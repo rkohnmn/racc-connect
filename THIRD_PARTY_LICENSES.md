@@ -27,7 +27,7 @@ This inventory is attribution information, not legal advice.
 | `cc` | `1.6.0` | `MIT OR Apache-2.0` | yes |
 | `cfg-if` | `1.0.5` | `MIT OR Apache-2.0` | yes |
 | `cfg_aliases` | `0.2.2` | `MIT` | yes |
-| `clipboard-win` | `5.4.1` | `BSL-1.0` | no |
+| `clipboard-win` | `5.4.3` | `BSL-1.0` | no |
 | `clipboard_macos` | `0.1.1` | `Apache-2.0` | yes |
 | `codespan-reporting` | `0.12.0` | `Apache-2.0` | yes |
 | `core-foundation` | `0.10.1` | `MIT OR Apache-2.0` | yes |
@@ -165,7 +165,7 @@ This inventory is attribution information, not legal advice.
 | `parking_lot` | `0.12.5` | `MIT OR Apache-2.0` | yes |
 | `parking_lot_core` | `0.9.12` | `MIT OR Apache-2.0` | yes |
 | `paste` | `1.0.15` | `MIT OR Apache-2.0` | yes |
-| `pin-project-lite` | `0.2.17` | `Apache-2.0 OR MIT` | yes |
+| `pin-project-lite` | `0.2.19` | `Apache-2.0 OR MIT` | yes |
 | `pkg-config` | `0.3.34` | `MIT OR Apache-2.0` | yes |
 | `png` | `0.18.1` | `MIT OR Apache-2.0` | yes |
 | `presser` | `0.3.1` | `MIT OR Apache-2.0` | yes |
@@ -185,9 +185,9 @@ This inventory is attribution information, not legal advice.
 | `same-file` | `1.0.6` | `Unlicense/MIT` | yes |
 | `scopeguard` | `1.2.0` | `MIT OR Apache-2.0` | yes |
 | `self_cell` | `1.3.0` | `Apache-2.0 OR GPL-2.0-only` | yes |
-| `serde` | `1.0.229` | `MIT OR Apache-2.0` | yes |
-| `serde_core` | `1.0.229` | `MIT OR Apache-2.0` | yes |
-| `serde_derive` | `1.0.229` | `MIT OR Apache-2.0` | yes |
+| `serde` | `1.0.230` | `MIT OR Apache-2.0` | yes |
+| `serde_core` | `1.0.230` | `MIT OR Apache-2.0` | yes |
+| `serde_derive` | `1.0.230` | `MIT OR Apache-2.0` | yes |
 | `serde_json` | `1.0.151` | `MIT OR Apache-2.0` | yes |
 | `shlex` | `2.0.1` | `MIT OR Apache-2.0` | yes |
 | `simd-adler32` | `0.3.10` | `MIT` | yes |
@@ -523,7 +523,7 @@ limitations under the License.
 
 ### SHA-256 `30fefc3a7d6a0041541858293bcbea2dde4caa4c0a5802f996a7f7e8c0085652`
 
-Found in: adler2 2.0.1 (`LICENSE-MIT`), cryoglyph 0.1.0 (`LICENSE-MIT`), glam 0.25.0 (`LICENSE-MIT`), glow 0.16.0 (`LICENSE-MIT`), itoa 1.0.18 (`LICENSE-MIT`), khronos-egl 6.0.0 (`LICENSE-MIT`), once_cell 1.21.4 (`LICENSE-MIT`), paste 1.0.15 (`LICENSE-MIT`), pin-project-lite 0.2.17 (`LICENSE-MIT`), proc-macro2 1.0.107 (`LICENSE-MIT`), quote 1.0.47 (`LICENSE-MIT`), rustc-hash 1.1.0 (`LICENSE-MIT`), rustc-hash 2.1.3 (`LICENSE-MIT`), serde 1.0.229 (`LICENSE-MIT`), serde_core 1.0.229 (`LICENSE-MIT`), serde_derive 1.0.229 (`LICENSE-MIT`), serde_json 1.0.151 (`LICENSE-MIT`), smol_str 0.2.2 (`LICENSE-MIT`), syn 2.0.119 (`LICENSE-MIT`), syn 3.0.6 (`LICENSE-MIT`), thiserror 1.0.69 (`LICENSE-MIT`), thiserror 2.0.21 (`LICENSE-MIT`), thiserror-impl 1.0.69 (`LICENSE-MIT`), thiserror-impl 2.0.21 (`LICENSE-MIT`), unicode-ident 1.0.26 (`LICENSE-MIT`), zmij 1.0.23 (`LICENSE-MIT`)
+Found in: adler2 2.0.1 (`LICENSE-MIT`), cryoglyph 0.1.0 (`LICENSE-MIT`), glam 0.25.0 (`LICENSE-MIT`), glow 0.16.0 (`LICENSE-MIT`), itoa 1.0.18 (`LICENSE-MIT`), khronos-egl 6.0.0 (`LICENSE-MIT`), once_cell 1.21.4 (`LICENSE-MIT`), paste 1.0.15 (`LICENSE-MIT`), pin-project-lite 0.2.19 (`LICENSE-MIT`), proc-macro2 1.0.107 (`LICENSE-MIT`), quote 1.0.47 (`LICENSE-MIT`), rustc-hash 1.1.0 (`LICENSE-MIT`), rustc-hash 2.1.3 (`LICENSE-MIT`), serde 1.0.230 (`LICENSE-MIT`), serde_core 1.0.230 (`LICENSE-MIT`), serde_derive 1.0.230 (`LICENSE-MIT`), serde_json 1.0.151 (`LICENSE-MIT`), smol_str 0.2.2 (`LICENSE-MIT`), syn 2.0.119 (`LICENSE-MIT`), syn 3.0.6 (`LICENSE-MIT`), thiserror 1.0.69 (`LICENSE-MIT`), thiserror 2.0.21 (`LICENSE-MIT`), thiserror-impl 1.0.69 (`LICENSE-MIT`), thiserror-impl 2.0.21 (`LICENSE-MIT`), unicode-ident 1.0.26 (`LICENSE-MIT`), zmij 1.0.23 (`LICENSE-MIT`)
 
 ```text
 Permission is hereby granted, free of charge, to any
@@ -3367,7 +3367,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ### SHA-256 `4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe`
 
-Found in: fdeflate 0.3.7 (`LICENSE-APACHE`), half 2.7.1 (`LICENSE-APACHE`), linebender_resource_handle 0.1.1 (`LICENSE-APACHE`), miniz_oxide 0.8.9 (`LICENSE-APACHE.md`), miniz_oxide 0.9.1 (`LICENSE-APACHE.md`), naga 27.0.3 (`LICENSE.APACHE`), pin-project-lite 0.2.17 (`LICENSE-APACHE`), range-alloc 0.1.5 (`LICENSE.APACHE`), raw-window-handle 0.6.2 (`LICENSE-APACHE.md`), wgpu 27.0.1 (`LICENSE.APACHE`), wgpu-core 27.0.3 (`LICENSE.APACHE`), wgpu-core-deps-apple 27.0.0 (`LICENSE.APACHE`), wgpu-core-deps-windows-linux-android 27.0.0 (`LICENSE.APACHE`), wgpu-hal 27.0.4 (`LICENSE.APACHE`), wgpu-types 27.0.1 (`LICENSE.APACHE`)
+Found in: fdeflate 0.3.7 (`LICENSE-APACHE`), half 2.7.1 (`LICENSE-APACHE`), linebender_resource_handle 0.1.1 (`LICENSE-APACHE`), miniz_oxide 0.8.9 (`LICENSE-APACHE.md`), miniz_oxide 0.9.1 (`LICENSE-APACHE.md`), naga 27.0.3 (`LICENSE.APACHE`), pin-project-lite 0.2.19 (`LICENSE-APACHE`), range-alloc 0.1.5 (`LICENSE.APACHE`), raw-window-handle 0.6.2 (`LICENSE-APACHE.md`), wgpu 27.0.1 (`LICENSE.APACHE`), wgpu-core 27.0.3 (`LICENSE.APACHE`), wgpu-core-deps-apple 27.0.0 (`LICENSE.APACHE`), wgpu-core-deps-windows-linux-android 27.0.0 (`LICENSE.APACHE`), wgpu-hal 27.0.4 (`LICENSE.APACHE`), wgpu-types 27.0.1 (`LICENSE.APACHE`)
 
 ```text
 Apache License
@@ -5261,7 +5261,7 @@ DEALINGS IN THE SOFTWARE.
 
 ### SHA-256 `85ad950cce8752f716dbf49be95b2639172cb49f291336d57f1fdc9989e38179`
 
-Found in: itoa 1.0.18 (`LICENSE-APACHE`), libc 0.2.190 (`LICENSE-APACHE`), litrs 1.0.0 (`LICENSE-APACHE`), paste 1.0.15 (`LICENSE-APACHE`), proc-macro2 1.0.107 (`LICENSE-APACHE`), proc-macro2-diagnostics 0.10.1 (`LICENSE-APACHE`), quote 1.0.47 (`LICENSE-APACHE`), rustc-hash 2.1.3 (`LICENSE-APACHE`), serde 1.0.229 (`LICENSE-APACHE`), serde_core 1.0.229 (`LICENSE-APACHE`), serde_derive 1.0.229 (`LICENSE-APACHE`), serde_json 1.0.151 (`LICENSE-APACHE`), syn 2.0.119 (`LICENSE-APACHE`), syn 3.0.6 (`LICENSE-APACHE`), thiserror 1.0.69 (`LICENSE-APACHE`), thiserror 2.0.21 (`LICENSE-APACHE`), thiserror-impl 1.0.69 (`LICENSE-APACHE`), thiserror-impl 2.0.21 (`LICENSE-APACHE`), unicode-ident 1.0.26 (`LICENSE-APACHE`)
+Found in: itoa 1.0.18 (`LICENSE-APACHE`), libc 0.2.190 (`LICENSE-APACHE`), litrs 1.0.0 (`LICENSE-APACHE`), paste 1.0.15 (`LICENSE-APACHE`), proc-macro2 1.0.107 (`LICENSE-APACHE`), proc-macro2-diagnostics 0.10.1 (`LICENSE-APACHE`), quote 1.0.47 (`LICENSE-APACHE`), rustc-hash 2.1.3 (`LICENSE-APACHE`), serde 1.0.230 (`LICENSE-APACHE`), serde_core 1.0.230 (`LICENSE-APACHE`), serde_derive 1.0.230 (`LICENSE-APACHE`), serde_json 1.0.151 (`LICENSE-APACHE`), syn 2.0.119 (`LICENSE-APACHE`), syn 3.0.6 (`LICENSE-APACHE`), thiserror 1.0.69 (`LICENSE-APACHE`), thiserror 2.0.21 (`LICENSE-APACHE`), thiserror-impl 1.0.69 (`LICENSE-APACHE`), thiserror-impl 2.0.21 (`LICENSE-APACHE`), unicode-ident 1.0.26 (`LICENSE-APACHE`)
 
 ```text
 Apache License
