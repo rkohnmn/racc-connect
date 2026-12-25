@@ -1,25 +1,32 @@
 //! Cursor metadata forwarding stays separate from encoded video frames.
+// Mac capture embeds the cursor. Only the hidden-position datagram is sent there.
+#[cfg(any(windows, test))]
 use crate::control_server::{ControlSendError, ControlSendHandle};
+#[cfg(any(windows, test))]
 use racc_capture::{
     CursorBlendMode as CaptureBlendMode, CursorPosition, CursorShape as CaptureShape,
 };
+#[cfg(any(windows, test))]
 use racc_core::HostConnectionId;
 use racc_net::{validate_bind_addr, BindPolicy};
-use racc_proto::{
-    encode_cursor_datagram, ControlMessage, CursorBlendMode, CursorShape, CursorUpdate,
-    MAX_CURSOR_BYTES, MAX_CURSOR_DIM,
-};
+use racc_proto::{encode_cursor_datagram, CursorUpdate};
+#[cfg(any(windows, test))]
+use racc_proto::{ControlMessage, CursorBlendMode, CursorShape, MAX_CURSOR_BYTES, MAX_CURSOR_DIM};
+#[cfg(any(windows, test))]
 use racc_topology::DisplayId;
 use std::fmt;
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
+#[cfg(any(windows, test))]
 use std::time::Duration;
 
+#[cfg(any(windows, test))]
 const SHAPE_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const CURSOR_DATAGRAM_LEN: usize = 19;
 
 #[derive(Debug)]
 pub enum CursorTransportError {
+    #[cfg(any(windows, test))]
     Control(ControlSendError),
     Io(io::Error),
     ShortDatagram,
@@ -27,6 +34,7 @@ pub enum CursorTransportError {
 impl fmt::Display for CursorTransportError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            #[cfg(any(windows, test))]
             Self::Control(error) => write!(formatter, "cursor control write failed: {error}"),
             Self::Io(error) => write!(formatter, "cursor UDP write failed: {error}"),
             Self::ShortDatagram => formatter.write_str("cursor UDP write was short"),
@@ -36,6 +44,7 @@ impl fmt::Display for CursorTransportError {
 impl std::error::Error for CursorTransportError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            #[cfg(any(windows, test))]
             Self::Control(error) => Some(error),
             Self::Io(error) => Some(error),
             Self::ShortDatagram => None,
@@ -43,6 +52,7 @@ impl std::error::Error for CursorTransportError {
     }
 }
 pub trait CursorTransport {
+    #[cfg(any(windows, test))]
     fn send_shape_confirmed(
         &mut self,
         connection_id: HostConnectionId,
@@ -53,6 +63,7 @@ pub trait CursorTransport {
 
 /// Production shape-control and nonblocking cursor-UDP transport.
 pub struct CursorNetworkTransport {
+    #[cfg(any(windows, test))]
     control: ControlSendHandle,
     socket: UdpSocket,
     datagram: Vec<u8>,
@@ -61,7 +72,7 @@ impl CursorNetworkTransport {
     pub fn bind(
         local_ip: IpAddr,
         target: SocketAddr,
-        control: ControlSendHandle,
+        #[cfg(any(windows, test))] control: ControlSendHandle,
     ) -> io::Result<Self> {
         validate_bind_addr(local_ip, BindPolicy::Tailscale).map_err(io::Error::other)?;
         validate_bind_addr(target.ip(), BindPolicy::Tailscale).map_err(io::Error::other)?;
@@ -75,6 +86,7 @@ impl CursorNetworkTransport {
         socket.set_nonblocking(true)?;
         socket.connect(target)?;
         Ok(Self {
+            #[cfg(any(windows, test))]
             control,
             socket,
             datagram: Vec::with_capacity(CURSOR_DATAGRAM_LEN),
@@ -82,6 +94,7 @@ impl CursorNetworkTransport {
     }
 }
 impl CursorTransport for CursorNetworkTransport {
+    #[cfg(any(windows, test))]
     fn send_shape_confirmed(
         &mut self,
         connection_id: HostConnectionId,
@@ -107,6 +120,7 @@ impl CursorTransport for CursorNetworkTransport {
     }
 }
 
+#[cfg(any(windows, test))]
 #[derive(Clone, Copy)]
 struct CursorSession {
     connection_id: HostConnectionId,
@@ -115,6 +129,7 @@ struct CursorSession {
     origin: (i32, i32),
 }
 
+#[cfg(any(windows, test))]
 /// Validates shapes and scopes cursor metadata to one authenticated stream epoch/display.
 #[derive(Default)]
 pub struct HostCursorDispatcher {
@@ -123,6 +138,7 @@ pub struct HostCursorDispatcher {
     active: Option<CursorSession>,
     announced: Option<(HostConnectionId, u16)>,
 }
+#[cfg(any(windows, test))]
 impl HostCursorDispatcher {
     pub fn new() -> Self {
         Self::default()
@@ -247,12 +263,14 @@ impl HostCursorDispatcher {
     }
 }
 
+#[cfg(any(windows, test))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CursorDispatch {
     Sent(CursorUpdate),
     DroppedWouldBlock,
     Suppressed,
 }
+#[cfg(any(windows, test))]
 #[derive(Debug)]
 pub enum CursorShapeError {
     Dimensions,
@@ -262,6 +280,7 @@ pub enum CursorShapeError {
     ShapeIdsExhausted,
     Transport(CursorTransportError),
 }
+#[cfg(any(windows, test))]
 impl fmt::Display for CursorShapeError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -278,6 +297,7 @@ impl fmt::Display for CursorShapeError {
         }
     }
 }
+#[cfg(any(windows, test))]
 impl std::error::Error for CursorShapeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
@@ -286,6 +306,7 @@ impl std::error::Error for CursorShapeError {
         }
     }
 }
+#[cfg(any(windows, test))]
 fn convert_shape(capture: CaptureShape, shape_id: u32) -> Result<CursorShape, CursorShapeError> {
     let width = usize::try_from(capture.width).map_err(|_| CursorShapeError::Dimensions)?;
     let height = usize::try_from(capture.height).map_err(|_| CursorShapeError::Dimensions)?;
@@ -322,6 +343,7 @@ fn convert_shape(capture: CaptureShape, shape_id: u32) -> Result<CursorShape, Cu
     })
 }
 
+#[cfg(any(windows, test))]
 fn valid_pixels(mode: CaptureBlendMode, bgra: &[u8]) -> bool {
     bgra.chunks_exact(4).all(|pixel| match pixel {
         [blue, green, red, alpha] => match mode {
@@ -350,6 +372,7 @@ mod tests {
         drop_updates: bool,
     }
     impl CursorTransport for FakeTransport {
+        #[cfg(any(windows, test))]
         fn send_shape_confirmed(
             &mut self,
             id: HostConnectionId,
