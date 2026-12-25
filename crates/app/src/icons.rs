@@ -17,6 +17,9 @@ pub(super) enum Icon {
     Plus,
     Full,
     Network,
+    Minimize,
+    Maximize,
+    Restore,
     Close,
     Back,
     Next,
@@ -145,6 +148,30 @@ impl canvas::Program<Message> for Glyph {
                             draw(line(&[((12. + x) / 2., y), (x, y), (x, (12. + y) / 2.)]));
                         }
                     }
+                }
+                Icon::Minimize => draw(line(&[(5., 12.), (19., 12.)])),
+                Icon::Maximize => draw(line(&[
+                    (5., 5.),
+                    (19., 5.),
+                    (19., 19.),
+                    (5., 19.),
+                    (5., 5.),
+                ])),
+                Icon::Restore => {
+                    draw(line(&[
+                        (4., 8.),
+                        (16., 8.),
+                        (16., 20.),
+                        (4., 20.),
+                        (4., 8.),
+                    ]));
+                    draw(line(&[
+                        (8., 8.),
+                        (8., 4.),
+                        (20., 4.),
+                        (20., 16.),
+                        (16., 16.),
+                    ]));
                 }
                 Icon::Close => {
                     draw(line(&[(5., 5.), (19., 19.)]));

@@ -24,6 +24,12 @@ pub mod tokens {
     pub const CYAN: Color = Color::from_rgb(0.31, 0.81, 0.97);
     /// Loss series and attention text.
     pub const AMBER: Color = Color::from_rgb(1., 0.74, 0.4);
+    /// Integrated window title height.
+    pub const TITLE_HEIGHT: f32 = 32.;
+    /// Width of a Windows caption button.
+    pub const CAPTION_WIDTH: f32 = 46.;
+    /// Draggable window edge thickness.
+    pub const RESIZE_GRIP: f32 = 5.;
     /// Device rail width in logical pixels.
     pub const DEVICE_RAIL_WIDTH: f32 = 72.0;
     /// Device sidebar width in logical pixels.

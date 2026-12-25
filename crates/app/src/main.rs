@@ -269,6 +269,13 @@ fn main() -> iced::Result {
             tokens::MIN_WINDOW_WIDTH,
             tokens::MIN_WINDOW_HEIGHT,
         )),
+        decorations: !cfg!(windows),
+        #[cfg(target_os = "macos")]
+        platform_specific: iced::window::settings::PlatformSpecific {
+            title_hidden: true,
+            titlebar_transparent: true,
+            fullsize_content_view: true,
+        },
         exit_on_close_request: false,
         ..Default::default()
     };
@@ -386,6 +393,12 @@ enum Message {
     OpenMacSettings(mac_permissions::PermissionPane),
     TelemetryTick,
     FrameTick(IcedInstant),
+    DragWindow,
+    ResizeWindow(iced::window::Direction),
+    MaximizeWindow,
+    Maximized(bool),
+    MinimizeWindow,
+    HideWindow,
     Resized(iced::Size),
     Moved(iced::Point),
     Minimized(Option<bool>),
@@ -413,6 +426,8 @@ struct App {
     local_host_worker: Option<LocalHostWorker>,
     frame_source: Arc<dyn FrameSource>,
     model: ViewModel,
+    hidden_to_tray: bool,
+    maximized: bool,
     fullscreen: bool,
     window_id: Option<iced::window::Id>,
     window_width: f32,
@@ -673,6 +688,8 @@ impl App {
             show_requests,
             frame_source,
             model,
+            hidden_to_tray: false,
+            maximized: false,
             fullscreen: false,
             window_id: None,
             window_width: settings
@@ -891,11 +908,11 @@ impl App {
                     self.print_measurement();
                     return iced::exit();
                 }
-                let mut tasks = vec![iced::window::oldest().map(Message::WindowId)];
-                if let Some(id) = self.window_id {
-                    tasks.push(iced::window::is_minimized(id).map(Message::Minimized));
-                }
-                return Task::batch(tasks);
+                return match self.window_id {
+                    Some(_) if self.hidden_to_tray => Task::none(),
+                    Some(id) => iced::window::is_minimized(id).map(Message::Minimized),
+                    None => iced::window::oldest().map(Message::WindowId),
+                };
             }
             Message::FrameTick(now) => {
                 if !self.measurement_ready && !self.measurement_wait_for_frame {
@@ -939,21 +956,61 @@ impl App {
                 }
             }
             Message::WindowId(id) => self.window_id = id,
+            Message::DragWindow => {
+                return self.window_id.map_or_else(Task::none, iced::window::drag)
+            }
+            Message::ResizeWindow(direction) => {
+                return self
+                    .window_id
+                    .map_or_else(Task::none, |id| iced::window::drag_resize(id, direction))
+            }
+            Message::MaximizeWindow => {
+                return self
+                    .window_id
+                    .map_or_else(Task::none, iced::window::toggle_maximize)
+            }
+            Message::MinimizeWindow => {
+                return self
+                    .window_id
+                    .map_or_else(Task::none, |id| iced::window::minimize(id, true))
+            }
+            Message::HideWindow => {
+                self.apply_action(UserAction::SetVisible(false));
+                return self.hide_to_tray();
+            }
+            Message::Maximized(value) => {
+                self.maximized = value;
+                self.capture_window_geometry();
+            }
             Message::Resized(size) => {
+                // Windows reports a tiny placeholder client area while iconic.
+                if !restorable_size(size) {
+                    return Task::none();
+                }
                 self.window_width = size.width;
                 self.window_height = size.height;
+                if let Some(id) = self.window_id {
+                    return iced::window::is_maximized(id).map(Message::Maximized);
+                }
                 self.capture_window_geometry();
             }
             Message::Moved(position) => {
+                // Ignore the off-screen position Windows assigns on minimize.
+                if cfg!(windows) && position.x <= -16_384. && position.y <= -16_384. {
+                    return Task::none();
+                }
                 self.window_x = position.x;
                 self.window_y = position.y;
+                if let Some(id) = self.window_id {
+                    return iced::window::is_maximized(id).map(Message::Maximized);
+                }
                 self.capture_window_geometry();
             }
             Message::Minimized(minimized) => {
-                if minimized == Some(true) && self.model.core.visible {
-                    self.apply_action(UserAction::SetVisible(false));
-                } else if minimized == Some(false) && !self.model.core.visible {
-                    self.apply_action(UserAction::SetVisible(true));
+                if let Some(visible) =
+                    visibility_change(self.hidden_to_tray, self.model.core.visible, minimized)
+                {
+                    self.apply_action(UserAction::SetVisible(visible));
                 }
             }
             Message::PhysicalKey {
@@ -981,8 +1038,7 @@ impl App {
             Message::FocusWidget(id) => return iced::widget::operation::focus(id),
             Message::CloseRequested(id) => {
                 self.window_id = Some(id);
-                self.apply_action(UserAction::SetVisible(false));
-                return self.hide_to_tray();
+                return self.update(Message::HideWindow);
             }
             Message::NativeVisibility(result) => match result {
                 Ok(()) if self.model.core.visible => {
@@ -992,6 +1048,7 @@ impl App {
                 }
                 Ok(()) => {}
                 Err(error) => {
+                    self.hidden_to_tray = false;
                     self.model.notification = Some(format!(
                         "The window could not be hidden or restored natively ({error}); using the taskbar or Dock instead."
                     ));
@@ -1038,11 +1095,13 @@ impl App {
         if !self.tray_initialized {
             return iced::window::minimize(id, true);
         }
+        self.hidden_to_tray = true;
         iced::window::run(id, |window| window_lifecycle::set_visible(window, false))
             .map(Message::NativeVisibility)
     }
 
     fn restore_window(&mut self) -> Task<Message> {
+        self.hidden_to_tray = false;
         self.apply_action(UserAction::SetVisible(true));
         let Some(id) = self.window_id else {
             return Task::none();
@@ -1075,6 +1134,7 @@ impl App {
 
     fn capture_window_geometry(&mut self) {
         if self.fullscreen
+            || self.maximized
             || !self.window_x.is_finite()
             || !self.window_y.is_finite()
             || !self.window_width.is_finite()
@@ -1711,6 +1771,7 @@ impl App {
     fn subscription(&self) -> Subscription<Message> {
         let mut subscriptions = vec![
             iced::time::every(TELEMETRY_PERIOD).map(|_| Message::TelemetryTick),
+            iced::window::open_events().map(|id| Message::WindowId(Some(id))),
             iced::window::resize_events().map(|(_, size)| Message::Resized(size)),
             iced::event::listen_with(|event, _status, id| match event {
                 iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
@@ -1813,7 +1874,7 @@ impl App {
         if self.fullscreen && self.model.page == Page::Session {
             return workspace.into();
         }
-        row![
+        let body = row![
             iced::widget::lazy(
                 (
                     keys.rail,
@@ -1847,8 +1908,56 @@ impl App {
             )
         ]
         .width(Fill)
-        .height(Fill)
-        .into()
+        .height(Fill);
+        let shell = column![self.title_bar(), body].width(Fill).height(Fill);
+        if cfg!(windows) && !self.maximized {
+            iced::widget::stack![shell, resize_handles()].into()
+        } else {
+            shell.into()
+        }
+    }
+
+    fn title_bar(&self) -> Element<'static, Message> {
+        let title = iced::widget::mouse_area(
+            container(
+                text("Racc Connect")
+                    .size(tokens::META_SIZE)
+                    .color(tokens::MUTED),
+            )
+            .center_x(Fill)
+            .center_y(tokens::TITLE_HEIGHT),
+        )
+        .on_press(Message::DragWindow)
+        .on_double_click(Message::MaximizeWindow);
+        let content: Element<'_, Message> = if cfg!(windows) {
+            let (glyph, label) = if self.maximized {
+                (Icon::Restore, "Restore")
+            } else {
+                (Icon::Maximize, "Maximize")
+            };
+            // Keep the caption centered without sacrificing the left drag target.
+            row![
+                iced::widget::mouse_area(
+                    iced::widget::Space::new()
+                        .width(tokens::CAPTION_WIDTH * 3.)
+                        .height(tokens::TITLE_HEIGHT)
+                )
+                .on_press(Message::DragWindow)
+                .on_double_click(Message::MaximizeWindow),
+                title,
+                caption_button(Icon::Minimize, "Minimize", Message::MinimizeWindow),
+                caption_button(glyph, label, Message::MaximizeWindow),
+                caption_button(Icon::Close, "Hide to tray", Message::HideWindow)
+            ]
+            .into()
+        } else {
+            title.into()
+        };
+        container(content)
+            .width(Fill)
+            .height(tokens::TITLE_HEIGHT)
+            .style(panel_style(tokens::RAIL))
+            .into()
     }
 
     fn device_rail(&self) -> Element<'static, Message> {
@@ -3924,6 +4033,88 @@ fn action_button(
     )
 }
 
+fn restorable_size(size: iced::Size) -> bool {
+    size.width >= tokens::MIN_WINDOW_WIDTH && size.height >= tokens::MIN_WINDOW_HEIGHT
+}
+
+// A hidden window can still report "not minimized", including in a late poll.
+fn visibility_change(hidden_to_tray: bool, visible: bool, minimized: Option<bool>) -> Option<bool> {
+    let next = !minimized?;
+    (!hidden_to_tray && visible != next).then_some(next)
+}
+
+fn caption_button(glyph: Icon, label: &'static str, action: Message) -> Element<'static, Message> {
+    let close = matches!(action, Message::HideWindow);
+    tooltip(
+        FocusableButton::wrap(
+            button(
+                container(icon(glyph, tokens::TEXT))
+                    .center_x(tokens::CAPTION_WIDTH)
+                    .center_y(tokens::TITLE_HEIGHT),
+            )
+            .padding(0)
+            .on_press(action.clone())
+            .style(move |_, status| button::Style {
+                background: match status {
+                    button::Status::Pressed | button::Status::Hovered => {
+                        Some(Background::Color(if close {
+                            tokens::DANGER
+                        } else {
+                            tokens::HOVER
+                        }))
+                    }
+                    _ => None,
+                },
+                ..Default::default()
+            }),
+            Some(action),
+            iced::advanced::widget::Id::from(label.to_owned()),
+        ),
+        text(label).size(tokens::META_SIZE),
+        iced::widget::tooltip::Position::Bottom,
+    )
+    .delay(Duration::from_millis(500))
+    .padding(tokens::SPACE_2)
+    .style(panel_style(tokens::CARD))
+    .into()
+}
+
+fn resize_handles() -> Element<'static, Message> {
+    use iced::{
+        mouse::Interaction::*,
+        widget::{mouse_area, Space},
+        window::Direction::*,
+        Length,
+    };
+    let edge = |direction, cursor, width: Length, height: Length| {
+        mouse_area(Space::new().width(width).height(height))
+            .interaction(cursor)
+            .on_press(Message::ResizeWindow(direction))
+    };
+    let grip = Length::Fixed(tokens::RESIZE_GRIP);
+    column![
+        row![
+            edge(NorthWest, ResizingDiagonallyDown, grip, grip),
+            edge(North, ResizingVertically, Fill, grip),
+            edge(NorthEast, ResizingDiagonallyUp, grip, grip)
+        ],
+        row![
+            edge(West, ResizingHorizontally, grip, Fill),
+            Space::new().width(Fill),
+            edge(East, ResizingHorizontally, grip, Fill)
+        ]
+        .height(Fill),
+        row![
+            edge(SouthWest, ResizingDiagonallyUp, grip, grip),
+            edge(South, ResizingVertically, Fill, grip),
+            edge(SouthEast, ResizingDiagonallyDown, grip, grip)
+        ]
+    ]
+    .width(Fill)
+    .height(Fill)
+    .into()
+}
+
 fn action_button_widget<'a>(
     content: impl Into<Element<'a, Message>>,
     action: Option<Message>,
@@ -4957,6 +5148,22 @@ mod cache_tests {
 
 #[cfg(test)]
 mod viewer_input_ui_tests {
+    #[test]
+    fn minimized_window_does_not_overwrite_restored_bounds() {
+        assert!(!super::restorable_size(iced::Size::new(160., 28.)));
+        assert!(super::restorable_size(iced::Size::new(1050., 640.)));
+    }
+
+    #[test]
+    fn minimized_poll_cannot_resume_a_hidden_viewer() {
+        use super::visibility_change;
+        assert_eq!(visibility_change(true, false, Some(false)), None);
+        assert_eq!(visibility_change(false, false, Some(false)), Some(true));
+        assert_eq!(visibility_change(false, true, Some(true)), Some(false));
+        assert_eq!(visibility_change(false, false, None), None);
+        assert_eq!(visibility_change(false, true, Some(false)), None);
+    }
+
     use super::*;
 
     #[test]
