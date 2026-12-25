@@ -526,6 +526,9 @@ fn receive_loop(socket: UdpSocket, context: ReceiverContext) {
     let mut reassembler = Reassembler::new(epoch);
     let mut buffer = [0u8; RECEIVE_BUFFER_LEN];
     while !stop.load(Ordering::Acquire) {
+        // A display reset can arrive while recv_from is blocked. Apply it
+        // before classifying the waking packet, which may be the only IDR.
+        let received = socket.recv_from(&mut buffer);
         while let Ok(new_epoch) = epoch_commands.try_recv() {
             let reset_events = reassembler.reset(new_epoch, elapsed_us(clock));
             emit_events(
@@ -536,7 +539,7 @@ fn receive_loop(socket: UdpSocket, context: ReceiverContext) {
                 &event_channel_drops,
             );
         }
-        match socket.recv_from(&mut buffer) {
+        match received {
             Ok((length, source)) => {
                 if source.ip() != expected_host_ip {
                     unexpected_peer_datagrams.fetch_add(1, Ordering::Relaxed);
@@ -605,6 +608,43 @@ fn emit_events(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "test-bind")]
+    #[test]
+    fn first_keyframe_after_each_display_reset_uses_the_new_epoch() -> Result<(), NetError> {
+        let local = SocketAddr::from(([127, 0, 0, 1], 0));
+        let policy = BindPolicy::TestOnlyLoopback;
+        let receiver = VideoReceiver::bind(local, local.ip(), 0, policy)?;
+        let sender = VideoSender::bind(
+            local,
+            receiver.local_addr()?,
+            policy,
+            DEFAULT_FRAME_INTERVAL_US,
+        )?;
+        for epoch in 1..=12 {
+            receiver.reset_epoch(epoch)?;
+            sender.send_frame(SenderFrame {
+                epoch,
+                frame_id: 1,
+                keyframe: true,
+                config: true,
+                capture_ts_us: 0,
+                bytes: vec![0, 0, 0, 1, 0x65, 0x88],
+            })?;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(NetError::Timeout);
+                }
+                if let VideoTransportEvent::FrameReady(frame) = receiver.recv_event(remaining)? {
+                    assert_eq!((frame.epoch, frame.frame_id), (epoch, 1));
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn m2_socket_and_thread_constants_match_the_transport_contract() {
