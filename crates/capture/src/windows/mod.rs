@@ -5,6 +5,7 @@
 //! capture thread. The crate never launches a service/helper or elevates itself.
 
 mod edid;
+mod wgc;
 
 use std::collections::{HashMap, VecDeque};
 use std::mem::size_of;
@@ -125,9 +126,14 @@ struct VideoScaler {
     processor: ID3D11VideoProcessor,
 }
 
+enum Source {
+    Desktop(IDXGIOutputDuplication),
+    Graphics(wgc::Session),
+}
+
 struct ActiveCapture {
     display_id: DisplayId,
-    duplication: IDXGIOutputDuplication,
+    source: Source,
     context: ID3D11DeviceContext,
     pool: TexturePool,
     width: u32,
@@ -179,6 +185,14 @@ impl WindowsCaptureBackend {
     /// Indicates whether the active output was opened with `DuplicateOutput1`.
     pub const fn used_duplicate_output1(&self) -> bool {
         self.duplicate_output1
+    }
+
+    /// Whether the current source is the interactive-only Windows Graphics Capture fallback.
+    pub fn uses_graphics_capture(&self) -> bool {
+        matches!(
+            self.active.as_ref().map(|active| &active.source),
+            Some(Source::Graphics(_))
+        )
     }
 
     /// Returns cumulative dropped frames for the active capture session.
@@ -260,7 +274,19 @@ impl WindowsCaptureBackend {
         } else {
             None
         };
-        let duplication = create_duplication(&output, &device)?;
+        let (source, extended) = match create_duplication(&output, &device) {
+            Ok((duplication, extended)) => (Source::Desktop(duplication), extended),
+            Err(error) if wgc::eligible(error.code()) => {
+                let session=wgc::Session::open(&output,&device,source_width,source_height)
+                    .map_err(|reason|CaptureError::Platform(format!("DXGI unsupported ({error}), Windows Graphics Capture unavailable: {reason}")))?;
+                (Source::Graphics(session), false)
+            }
+            Err(error) => {
+                return Err(CaptureError::Platform(format!(
+                    "create desktop duplication: {error}"
+                )))
+            }
+        };
         let mut resources: Vec<Arc<dyn GpuResource>> = Vec::with_capacity(3);
         for _ in 0..3 {
             let desc = D3D11_TEXTURE2D_DESC {
@@ -297,10 +323,10 @@ impl WindowsCaptureBackend {
             }));
         }
         let pool = TexturePool::new(resources)?;
-        self.duplicate_output1 = duplication.1;
+        self.duplicate_output1 = extended;
         Ok(ActiveCapture {
             display_id,
-            duplication: duplication.0,
+            source,
             context,
             pool,
             width,
@@ -798,23 +824,31 @@ fn scale_texture(
 fn create_duplication(
     output: &IDXGIOutput,
     device: &ID3D11Device,
-) -> Result<(IDXGIOutputDuplication, bool), CaptureError> {
+) -> Result<(IDXGIOutputDuplication, bool), WinError> {
     let formats = [DXGI_FORMAT_B8G8R8A8_UNORM];
     // SAFETY: Interface casts query COM for supported interfaces, and `device` is a live D3D11
     // device created for this output's adapter. DuplicateOutput1 uses one initialized format.
     if let Ok(output5) = output.cast::<IDXGIOutput5>() {
-        if let Ok(duplication) = unsafe { output5.DuplicateOutput1(device, 0, &formats) } {
-            return Ok((duplication, true));
+        // SAFETY: Output and D3D device share an adapter and formats is live through the call.
+        match unsafe { output5.DuplicateOutput1(device, 0, &formats) } {
+            Ok(duplication) => return Ok((duplication, true)),
+            Err(error)
+                if matches!(
+                    classify_hresult(error.code()),
+                    CaptureCondition::AccessDenied
+                        | CaptureCondition::SessionDisconnected
+                        | CaptureCondition::DxgiAccessLost
+                ) =>
+            {
+                return Err(error)
+            }
+            Err(_) => {}
         }
     }
     // SAFETY: The same live output/device pair is passed through DXGI's documented fallback API.
-    let output1: IDXGIOutput1 = output
-        .cast()
-        .map_err(|error| CaptureError::Platform(format!("output lacks IDXGIOutput1: {error}")))?;
+    let output1: IDXGIOutput1 = output.cast()?;
     // SAFETY: `device` belongs to the same adapter as `output`; returned duplication is RAII-owned.
-    unsafe { output1.DuplicateOutput(device) }
-        .map(|duplication| (duplication, false))
-        .map_err(|error| CaptureError::Platform(format!("create desktop duplication: {error}")))
+    unsafe { output1.DuplicateOutput(device) }.map(|duplication| (duplication, false))
 }
 
 enum NativeCaptureFailure {
@@ -827,16 +861,34 @@ fn acquire_copy_and_metadata(
     timeout: Duration,
     pending: &mut VecDeque<CaptureEvent>,
 ) -> Result<(), NativeCaptureFailure> {
+    let duplication = match &mut active.source {
+        Source::Desktop(duplication) => duplication.clone(),
+        Source::Graphics(session) => {
+            let started = Instant::now();
+            let Some(frame) = session
+                .next(timeout, pending)
+                .map_err(NativeCaptureFailure::Os)?
+            else {
+                return Ok(());
+            };
+            let now = Instant::now();
+            return submit_texture(
+                active,
+                pending,
+                &frame.texture,
+                DamageSummary::Full,
+                now,
+                duration_micros(now.saturating_duration_since(started)),
+            );
+        }
+    };
     let timeout_ms = timeout.as_millis().min(u128::from(u32::MAX)) as u32;
     let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
     let mut desktop_resource: Option<IDXGIResource> = None;
     // SAFETY: Both output pointers refer to initialized local storage; timeout is capped at 16 ms.
     let acquire_started = Instant::now();
-    let acquired = unsafe {
-        active
-            .duplication
-            .AcquireNextFrame(timeout_ms, &mut info, &mut desktop_resource)
-    };
+    let acquired =
+        unsafe { duplication.AcquireNextFrame(timeout_ms, &mut info, &mut desktop_resource) };
     if let Err(error) = acquired {
         if error.code() == DXGI_ERROR_WAIT_TIMEOUT {
             return Ok(());
@@ -846,7 +898,7 @@ fn acquire_copy_and_metadata(
     let acquired_at = Instant::now();
     let acquire_wait_us = duration_micros(acquired_at.saturating_duration_since(acquire_started));
     let release = AcquiredFrame {
-        duplication: active.duplication.clone(),
+        duplication: duplication.clone(),
     };
     if info.ProtectedContentMaskedOut.as_bool() {
         queue_pending(
@@ -857,7 +909,7 @@ fn acquire_copy_and_metadata(
         return Ok(());
     }
     if info.PointerShapeBufferSize > 0 {
-        if let Some(shape) = read_cursor_shape(&active.duplication, info.PointerShapeBufferSize)? {
+        if let Some(shape) = read_cursor_shape(&duplication, info.PointerShapeBufferSize)? {
             queue_pending(pending, CaptureEvent::CursorShape(shape));
         }
     }
@@ -872,58 +924,75 @@ fn acquire_copy_and_metadata(
         );
     }
     if info.LastPresentTime != 0 {
-        let Some(lease) = active.pool.try_acquire() else {
-            drop(release);
-            return Ok(());
-        };
         let resource = desktop_resource.ok_or(NativeCaptureFailure::InvalidFrame)?;
         // SAFETY: The acquired DXGI resource is owned for this frame and cast only to the D3D11
         // texture interface supplied by Desktop Duplication. The pool texture has matching dimensions.
         let source: ID3D11Texture2D = resource.cast().map_err(NativeCaptureFailure::Os)?;
-        let destination = lease
-            .resource()
-            .as_any()
-            .downcast_ref::<WindowsGpuTexture>()
-            .ok_or(NativeCaptureFailure::InvalidFrame)?;
-        let copy_scale_started = Instant::now();
-        if let Some(scaler) = active.scaler.as_ref() {
-            scale_texture(scaler, &source, &destination.texture)
-                .map_err(NativeCaptureFailure::Os)?;
-        } else {
-            // SAFETY: Both resources are live D3D11 textures from the same adapter/device and have
-            // identical dimensions/format; CopyResource is asynchronous and performs no CPU mapping.
-            unsafe { active.context.CopyResource(&destination.texture, &source) };
-        }
-        let copy_scale_submit_us = duration_micros(copy_scale_started.elapsed());
-        let frame_interval_us = active.last_frame_at.map_or(0, |previous| {
-            duration_micros(acquired_at.saturating_duration_since(previous))
-        });
-        let damage = read_damage(active)?;
-        let frame = GpuFrame {
-            lease,
-            display_id: active.display_id,
-            width: active.width,
-            height: active.height,
-            pixel_format: PixelFormat::Bgra8,
-            capture_ts_us: duration_micros(
-                acquired_at.saturating_duration_since(active.started_at),
-            ),
+        let damage = read_damage(active, &duplication)?;
+        submit_texture(
+            active,
+            pending,
+            &source,
             damage,
+            acquired_at,
             acquire_wait_us,
-            copy_scale_submit_us,
-            frame_interval_us,
-            dropped_frames: active
-                .pool
-                .dropped_newest()
-                .saturating_add(active.dropped_queue_frames),
-        };
-        if queue_pending(pending, CaptureEvent::Frame(frame)) {
-            active.last_frame_at = Some(acquired_at);
-        } else {
-            active.dropped_queue_frames = active.dropped_queue_frames.saturating_add(1);
-        }
+        )?;
     }
     drop(release);
+    Ok(())
+}
+
+fn submit_texture(
+    active: &mut ActiveCapture,
+    pending: &mut VecDeque<CaptureEvent>,
+    source: &ID3D11Texture2D,
+    damage: DamageSummary,
+    acquired_at: Instant,
+    acquire_wait_us: u64,
+) -> Result<(), NativeCaptureFailure> {
+    let Some(lease) = active.pool.try_acquire() else {
+        return Ok(());
+    };
+    let destination = lease
+        .resource()
+        .as_any()
+        .downcast_ref::<WindowsGpuTexture>()
+        .ok_or(NativeCaptureFailure::InvalidFrame)?;
+    let copy_scale_started = Instant::now();
+    if let Some(scaler) = active.scaler.as_ref() {
+        scale_texture(scaler, source, &destination.texture).map_err(NativeCaptureFailure::Os)?;
+    } else {
+        // SAFETY: Both resources are live D3D11 textures from the same adapter/device and have
+        // identical dimensions/format; CopyResource is asynchronous and performs no CPU mapping.
+        unsafe { active.context.CopyResource(&destination.texture, source) };
+    }
+    let copy_scale_submit_us = duration_micros(copy_scale_started.elapsed());
+    let frame_interval_us = active.last_frame_at.map_or(0, |previous| {
+        duration_micros(acquired_at.saturating_duration_since(previous))
+    });
+
+    let frame = GpuFrame {
+        lease,
+        display_id: active.display_id,
+        width: active.width,
+        height: active.height,
+        pixel_format: PixelFormat::Bgra8,
+        capture_ts_us: duration_micros(acquired_at.saturating_duration_since(active.started_at)),
+        damage,
+        acquire_wait_us,
+        copy_scale_submit_us,
+        frame_interval_us,
+        dropped_frames: active
+            .pool
+            .dropped_newest()
+            .saturating_add(active.dropped_queue_frames),
+    };
+    if queue_pending(pending, CaptureEvent::Frame(frame)) {
+        active.last_frame_at = Some(acquired_at);
+    } else {
+        active.dropped_queue_frames = active.dropped_queue_frames.saturating_add(1);
+    }
+
     Ok(())
 }
 
@@ -957,12 +1026,15 @@ fn map_output_relative_coordinate(relative: i32, origin: i32) -> i32 {
     origin.saturating_add(relative)
 }
 
-fn read_damage(active: &mut ActiveCapture) -> Result<DamageSummary, NativeCaptureFailure> {
+fn read_damage(
+    active: &mut ActiveCapture,
+    duplication: &IDXGIOutputDuplication,
+) -> Result<DamageSummary, NativeCaptureFailure> {
     let mut dirty_bytes = (active.dirty_rects.len() * size_of::<RECT>()) as u32;
     // SAFETY: The fixed initialized RECT buffer is bounded to 4096 entries, and byte capacity
     // matches its exact allocation. DXGI writes no more than the declared capacity.
     let dirty = unsafe {
-        active.duplication.GetFrameDirtyRects(
+        duplication.GetFrameDirtyRects(
             dirty_bytes,
             active.dirty_rects.as_mut_ptr(),
             &mut dirty_bytes,
@@ -978,7 +1050,7 @@ fn read_damage(active: &mut ActiveCapture) -> Result<DamageSummary, NativeCaptur
     // SAFETY: The fixed initialized move-rect buffer is bounded to 4096 entries, and byte capacity
     // matches its allocation; DXGI reports overflow instead of writing beyond it.
     let moved = unsafe {
-        active.duplication.GetFrameMoveRects(
+        duplication.GetFrameMoveRects(
             moved_bytes,
             active.move_rects.as_mut_ptr(),
             &mut moved_bytes,
@@ -1134,13 +1206,6 @@ fn wide_to_string(value: &[u16]) -> String {
         .unwrap_or(value.len());
     String::from_utf16_lossy(&value[..end])
 }
-
-/// Explicitly documented placeholder for a future WGC capture implementation.
-///
-/// M5a keeps DXGI Desktop Duplication as the primary path. Windows.Graphics.Capture is deferred;
-/// it may be considered if a hybrid-GPU configuration cannot create duplication on its display
-/// adapter. WGC's secure-desktop limitation would remain.
-pub struct WindowsGraphicsCaptureFallback;
 
 #[cfg(test)]
 mod tests {
