@@ -822,10 +822,9 @@ impl ViewerSession {
             }
             return Vec::new();
         }
-        let handshake_timed_out = matches!(
-            self.phase,
-            ViewerPhase::AwaitingHelloAck | ViewerPhase::AwaitingTopology
-        ) && self
+        // Hiding the window may change the phase to Paused before the
+        // initial topology arrives. It must not disarm the handshake timer.
+        let handshake_timed_out = self
             .handshake_deadline_us
             .is_some_and(|deadline| now_us >= deadline);
         let heartbeat_timed_out = !matches!(
@@ -1301,6 +1300,18 @@ mod tests {
             ]
         );
         assert_eq!(session.backoff().retry_at_us(), Some(5_500_100));
+    }
+
+    #[test]
+    fn pause_does_not_mask_missing_topology() {
+        let mut session = ViewerSession::new(hello());
+        session.on_connect_at(0);
+        session.on_hello_ack_at(ack(), 100);
+        session.on_pause();
+        session.on_control_activity_at(HANDSHAKE_TIMEOUT_US);
+        assert!(session
+            .tick(100 + HANDSHAKE_TIMEOUT_US)
+            .contains(&ViewerAction::DisconnectTransport));
     }
 
     #[test]

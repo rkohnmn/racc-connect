@@ -40,6 +40,8 @@ pub struct FragmentMetadata {
 /// One complete encoded frame ready for a decoder.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FrameData {
+    /// Original stream epoch, retained even across asynchronous receiver resets.
+    pub epoch: u16,
     /// Frame identifier.
     pub frame_id: u32,
     /// Whether this frame is a keyframe.
@@ -574,6 +576,7 @@ impl Reassembler {
         );
         self.state.completed.push(CompletedFrame {
             data: FrameData {
+                epoch: metadata.epoch,
                 frame_id,
                 keyframe: metadata.keyframe,
                 config: metadata.config,
@@ -1245,6 +1248,9 @@ mod tests {
         let reset = reassembler.reset(8, 5);
         assert!(reset.contains(&ReassemblyEvent::NeedKeyframe(8)));
         assert_eq!(reassembler.epoch(), 8);
+        assert_eq!(all[0].epoch, 7);
+        let next = delivered(reassembler.push_datagram(&wrong, 6));
+        assert_eq!(next[0].epoch, 8);
         assert_eq!(reassembler.stats(5).counters.current_inflight_frames, 0);
     }
 

@@ -1058,7 +1058,7 @@ fn run<D, F, S>(
                     send_control(&mut writer, ControlMessage::SetQuality(v))
                 }
                 ViewerCommand::SendInput(v) => {
-                    send_control(&mut writer, ControlMessage::InputEvent(v))
+                    actions(session.on_user_input(v), &mut writer, &events, &dropped)
                 }
                 ViewerCommand::SendReport(v) => {
                     send_control(&mut writer, ControlMessage::ViewerReport(v))
@@ -1237,17 +1237,30 @@ fn run<D, F, S>(
                             } else {
                                 VideoCommand::ResetEpoch(reset.epoch)
                             };
-                            if video_tx.send(command).is_err() {
-                                fail(&events, &dropped, "decode worker closed");
-                                closing = true;
-                            } else {
-                                video_ready = reset.status == StreamStatus::Ok;
-                                update_video_activation(
-                                    &video_activation,
-                                    connected,
-                                    visible,
-                                    video_ready,
-                                );
+                            // The worker may itself be waiting to send a decode event.
+                            // Never block both ends of the bounded channels.
+                            match video_tx.try_send(command) {
+                                Err(TrySendError::Disconnected(_)) => {
+                                    fail(&events, &dropped, "decode worker closed");
+                                    closing = true;
+                                    continue;
+                                }
+                                Err(TrySendError::Full(_)) => {
+                                    // A missed reset makes subsequent frames unsafe to use.
+                                    // Reconnect to obtain a fresh topology and keyframe.
+                                    video_activation.store(false, Ordering::Release);
+                                    writer = None;
+                                    continue;
+                                }
+                                Ok(()) => {
+                                    video_ready = reset.status == StreamStatus::Ok;
+                                    update_video_activation(
+                                        &video_activation,
+                                        connected,
+                                        visible,
+                                        video_ready,
+                                    );
+                                }
                             }
                             let now = now_us(clock);
                             telemetry.set_stream(now, CodecKind::H264, decoder_kind, reset.epoch);
@@ -1475,6 +1488,9 @@ fn run<D, F, S>(
                 is_keyframe,
                 bytes,
             })) => {
+                if !video_ready || !visible || session.epoch() != Some(epoch) {
+                    continue;
+                }
                 telemetry.record_frame(now_us(clock), false);
                 telemetry.record_bytes(now_us(clock), bytes);
                 telemetry.set_stream(now_us(clock), CodecKind::H264, decoder_kind, epoch);
@@ -1841,9 +1857,9 @@ fn video_loop<D: Decoder + 'static, S: FrameSink + 'static>(
         apply_video_activation(&activation, &mut active, &mut pipeline);
         match receiver.recv_event(VIDEO_POLL) {
             Ok(VideoTransportEvent::FrameReady(frame))
-                if active && activation.load(Ordering::Acquire) =>
+                if frame.epoch == current_epoch && active && activation.load(Ordering::Acquire) =>
             {
-                let epoch = current_epoch;
+                let epoch = frame.epoch;
                 let frame_id = frame.frame_id;
                 let is_keyframe = frame.keyframe;
                 let encoded_bytes = u64::try_from(frame.bytes.len()).unwrap_or(u64::MAX);
@@ -1905,11 +1921,18 @@ fn video_loop<D: Decoder + 'static, S: FrameSink + 'static>(
                                 &dropped,
                                 ViewerRuntimeEvent::FrameAvailable { epoch, frame_id },
                             );
-                            let _ = tx.try_send(Input::Video(VideoEvent::FrameDecoded {
+                            let decoded = Input::Video(VideoEvent::FrameDecoded {
                                 epoch,
                                 is_keyframe,
                                 bytes: encoded_bytes,
-                            }));
+                            });
+                            // Keyframes commit the input mapping. Only ordinary
+                            // frame statistics may be lost under queue pressure.
+                            if is_keyframe {
+                                let _ = tx.send(decoded);
+                            } else {
+                                let _ = tx.try_send(decoded);
+                            }
                         }
                     }
                     Err(e) => {
