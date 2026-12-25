@@ -240,7 +240,9 @@ impl ViewerSession {
     pub fn on_control_activity_at(&mut self, now_us: u64) {
         self.clock_now_us = now_us;
         self.last_control_activity_us = Some(now_us);
-        self.next_heartbeat_us = Some(now_us.saturating_add(HEARTBEAT_INTERVAL_US));
+        // Inbound traffic must not postpone outbound keepalives indefinitely.
+        self.next_heartbeat_us
+            .get_or_insert(now_us.saturating_add(HEARTBEAT_INTERVAL_US));
     }
 
     /// Matches a Pong, updates RTT estimation, and returns the measured RTT.
@@ -291,7 +293,7 @@ impl ViewerSession {
             return Vec::new();
         }
         self.on_control_activity_at(now_us);
-        self.handshake_deadline_us = None;
+        self.handshake_deadline_us = Some(now_us.saturating_add(HANDSHAKE_TIMEOUT_US));
         if ack.status == HelloStatus::Busy {
             self.phase = ViewerPhase::Reconnecting;
             self.busy_retry_at_us = Some(now_us.saturating_add(BUSY_RETRY_DELAY_US));
@@ -343,6 +345,7 @@ impl ViewerSession {
                 return Vec::new();
             }
         }
+        self.handshake_deadline_us = None;
         self.topology = Some(incoming);
         let mut actions = Vec::new();
         if let Some(selected) = self.selected_display {
@@ -1298,6 +1301,25 @@ mod tests {
             ]
         );
         assert_eq!(session.backoff().retry_at_us(), Some(5_500_100));
+    }
+
+    #[test]
+    fn traffic_neither_starves_outbound_heartbeats_nor_masks_missing_topology() {
+        let mut session = ViewerSession::new(hello());
+        session.on_connect_at(0);
+        session.on_hello_ack_at(ack(), 100);
+        for index in 1..=4 {
+            let now = 100 + index * HEARTBEAT_INTERVAL_US;
+            session.on_control_activity_at(now - 1);
+            assert!(matches!(
+                session.tick(now).as_slice(),
+                [ViewerAction::SendControl(ControlMessage::Ping(_))]
+            ));
+        }
+        session.on_control_activity_at(HANDSHAKE_TIMEOUT_US);
+        assert!(session
+            .tick(100 + HANDSHAKE_TIMEOUT_US)
+            .contains(&ViewerAction::DisconnectTransport));
     }
 
     #[test]

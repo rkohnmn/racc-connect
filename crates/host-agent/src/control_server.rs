@@ -869,12 +869,19 @@ fn handle_connection<R: HostRuntimeAdapter, A: PeerAuthorizer>(
         },
     );
 
-    while !shared.stopping.load(Ordering::Acquire) {
+    // Only a complete inbound control message proves the viewer is alive.
+    // A stalled peer must release its input state and single-viewer slot.
+    let silence_limit = Duration::from_millis(racc_session::HEARTBEAT_TIMEOUT_MS);
+    let mut last_message = Instant::now();
+    while !shared.stopping.load(Ordering::Acquire) && last_message.elapsed() < silence_limit {
         if flush_outbound(&mut connection, &outbound_receiver) {
             break;
         }
-        let message = match connection.recv() {
-            Ok(message) => message,
+        let message = match connection.recv_poll() {
+            Ok(message) => {
+                last_message = Instant::now();
+                message
+            }
             Err(ControlError::Timeout) => continue,
             Err(_) => break,
         };
@@ -977,7 +984,7 @@ fn receive_hello(connection: &mut ControlConn, stopping: &AtomicBool) -> Option<
         if stopping.load(Ordering::Acquire) || Instant::now() >= deadline {
             return None;
         }
-        match connection.recv() {
+        match connection.recv_poll() {
             Ok(ControlMessage::Hello(hello)) => return Some(hello),
             Ok(_) => return None,
             Err(ControlError::Timeout) => {}
@@ -1241,6 +1248,43 @@ mod tests {
             |_| {},
         );
         assert!(matches!(result, Err(HostControlServerError::Control(_))));
+    }
+
+    #[test]
+    fn silent_authenticated_viewer_is_disconnected_while_tcp_is_open() {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let runtime = Arc::new(Mutex::new(FakeRuntime {
+            order: Arc::clone(&order),
+            disconnected: false,
+        }));
+        let authorizer = Arc::new(Mutex::new(FakeAuthorizer {
+            order,
+            decision: HostPeerAuthorization::Approved {
+                peer_key: "test-node".to_owned(),
+            },
+        }));
+        let mut server = HostControlServer::bind_loopback_for_test(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            ControlSettings::default(),
+            Arc::clone(&runtime),
+            authorizer,
+            |_| {},
+        )
+        .expect("server");
+        let mut client = racc_net::connect_control(
+            server.local_addr(),
+            BindPolicy::TestOnlyLoopback,
+            ControlSettings {
+                read_timeout: Some(Duration::from_secs(8)),
+                ..ControlSettings::default()
+            },
+        )
+        .expect("client");
+        client.send(&ControlMessage::Hello(hello())).expect("hello");
+        assert!(matches!(client.recv(), Ok(ControlMessage::HelloAck(_))));
+        assert!(matches!(client.recv(), Err(ControlError::Closed)));
+        assert!(lock(&runtime).disconnected);
+        server.stop().expect("shutdown");
     }
 
     #[test]

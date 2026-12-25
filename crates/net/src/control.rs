@@ -185,6 +185,20 @@ impl ControlConn {
             &mut self.decoder,
             &mut self.ready,
             &mut self.read_buffer,
+            false,
+        )
+    }
+
+    /// Reads at most one socket chunk, retaining partial frames across calls.
+    /// Returns Timeout on partial progress so the owner can check cancellation
+    /// and deadlines even when bytes arrive faster than the socket timeout.
+    pub fn recv_poll(&mut self) -> Result<ControlMessage, ControlError> {
+        receive_message(
+            &mut self.stream,
+            &mut self.decoder,
+            &mut self.ready,
+            &mut self.read_buffer,
+            true,
         )
     }
 
@@ -238,6 +252,20 @@ impl ControlReadHalf {
             &mut self.decoder,
             &mut self.ready,
             &mut self.read_buffer,
+            false,
+        )
+    }
+
+    /// Reads at most one socket chunk, retaining partial frames across calls.
+    /// Returns Timeout on partial progress so the owner can check cancellation
+    /// and deadlines even when bytes arrive faster than the socket timeout.
+    pub fn recv_poll(&mut self) -> Result<ControlMessage, ControlError> {
+        receive_message(
+            &mut self.stream,
+            &mut self.decoder,
+            &mut self.ready,
+            &mut self.read_buffer,
+            true,
         )
     }
 }
@@ -267,6 +295,7 @@ fn receive_message(
     decoder: &mut FrameDecoder,
     ready: &mut VecDeque<ControlMessage>,
     read_buffer: &mut [u8; 4096],
+    single_read: bool,
 ) -> Result<ControlMessage, ControlError> {
     if let Some(message) = ready.pop_front() {
         return Ok(message);
@@ -294,6 +323,9 @@ fn receive_message(
         decoder.feed(chunk, |message| ready.push_back(message))?;
         if let Some(message) = ready.pop_front() {
             return Ok(message);
+        }
+        if single_read {
+            return Err(ControlError::Timeout);
         }
     }
 }
@@ -480,6 +512,21 @@ mod tests {
         let received = receiver.recv();
         assert_eq!(received.ok(), Some(ControlMessage::PauseVideo(PauseVideo)));
         assert!(writer.join().is_ok());
+    }
+
+    #[test]
+    fn polling_yields_on_partial_frames_and_preserves_buffered_messages() {
+        let (mut receiver, mut sender) =
+            connected_pair(Some(Duration::from_secs(1))).expect("pair");
+        let message = ControlMessage::PauseVideo(PauseVideo);
+        let mut frame = Vec::new();
+        message.encode_frame(&mut frame).expect("encode");
+        sender.stream.write_all(&frame[..1]).expect("prefix");
+        assert!(matches!(receiver.recv_poll(), Err(ControlError::Timeout)));
+        sender.stream.write_all(&frame[1..]).expect("body");
+        sender.send(&message).expect("second");
+        assert_eq!(receiver.recv().ok(), Some(message.clone()));
+        assert_eq!(receiver.recv().ok(), Some(message));
     }
 
     #[test]

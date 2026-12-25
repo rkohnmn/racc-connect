@@ -14,7 +14,7 @@ use racc_net::{
 };
 use racc_proto::{
     ClipboardOrigin, ClipboardSyncControl, ControlMessage, CursorShape, CursorUpdate, Hello,
-    HelloAck, HelloStatus, HostEventKind, InputEvent, LogicalClock, OsType, Ping, Pong, SetQuality,
+    HelloAck, HelloStatus, HostEventKind, InputEvent, LogicalClock, OsType, Pong, SetQuality,
     StatsReport, StreamReset, StreamStatus, ViewerReport, CLIPBOARD_LOGICAL_CLOCK_VERSION,
     MAX_VIEWER_REPORT_DROPPED_FRAMES, MAX_VIEWER_REPORT_DURATION_MS, PROTOCOL_VERSION,
 };
@@ -37,17 +37,14 @@ pub const VIEWER_RUNTIME_EVENT_CAPACITY: usize = 64;
 const INPUT_CAPACITY: usize = 16;
 const VIDEO_COMMAND_CAPACITY: usize = 8;
 const CONTROL_POLL: Duration = Duration::from_millis(100);
-const CONTROL_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const RUNTIME_POLL: Duration = Duration::from_millis(20);
 const VIDEO_POLL: Duration = Duration::from_millis(5);
 const MAX_ERROR_BYTES: usize = 256;
 const CLIPBOARD_ACTION_CAPACITY: usize = 8;
 const CLIPBOARD_METADATA_CAPACITY: usize = 16;
 const TELEMETRY_INTERVAL: Duration = Duration::from_millis(250);
-const PING_INTERVAL: Duration = Duration::from_secs(1);
 const VIEWER_REPORT_INTERVAL_US: u64 = 1_000_000;
 const VIEWER_DECODE_SAMPLE_CAPACITY: usize = 120;
-const PING_TIMEOUT_US: u64 = 5_000_000;
 const VIEWER_CLIPBOARD_ORIGIN: OriginId = OriginId(0);
 const HOST_CLIPBOARD_ORIGIN: OriginId = OriginId(1);
 
@@ -742,7 +739,6 @@ fn run<D, F, S>(
     let mut writer: Option<ControlWriteHalf> = None;
     let mut active_control: Option<ActiveControlReader> = None;
     let mut control_generation = 0_u64;
-    let mut handshake_deadline: Option<Instant> = None;
     let mut connect_pending = false;
     if !request_control_connect(&connect_request_tx, &mut connect_pending) {
         fail(
@@ -807,10 +803,8 @@ fn run<D, F, S>(
     let mut resume_after_topology = false;
     let mut closing = false;
     let mut last_loss_marker = 0_u64;
-    let mut next_ping_us = 0_u64;
     let mut next_telemetry_us = 0_u64;
     let mut report_cadence = ViewerReportCadence::default();
-    let mut ping_nonce = 1_u64;
     while !closing && !stop.load(Ordering::Acquire) {
         match connect_result_rx.try_recv() {
             Ok(Ok(control)) => {
@@ -820,9 +814,13 @@ fn run<D, F, S>(
                     Ok((next_writer, reader)) => {
                         writer = Some(next_writer);
                         active_control = Some(reader);
-                        handshake_deadline = Some(Instant::now() + CONTROL_HANDSHAKE_TIMEOUT);
                         telemetry.set_connection_state(now_us(clock), ConnectionState::Handshaking);
-                        actions(session.on_connect(), &mut writer, &events, &dropped);
+                        actions(
+                            session.on_connect_at(now_us(clock)),
+                            &mut writer,
+                            &events,
+                            &dropped,
+                        );
                     }
                     Err(_) => {
                         let now = now_us(clock);
@@ -873,13 +871,6 @@ fn run<D, F, S>(
             Err(TryRecvError::Disconnected) => {
                 fail(&events, &dropped, "control connector stopped unexpectedly");
                 closing = true;
-            }
-        }
-        if !connected && handshake_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            if let Some(generation) = active_control.as_ref().map(|active| active.generation) {
-                if tx.try_send(Input::ControlClosed { generation }).is_ok() {
-                    handshake_deadline = None;
-                }
             }
         }
         if let Some(change) = clipboard_change
@@ -962,7 +953,15 @@ fn run<D, F, S>(
                 ),
             }
         }
-        match rx.recv_timeout(RUNTIME_POLL) {
+        // A failed write may leave a partial frame on the wire. Retire that
+        // generation before accepting more commands, even with a full queue.
+        let input = match active_control.as_ref() {
+            Some(active) if writer.is_none() => Ok(Input::ControlClosed {
+                generation: active.generation,
+            }),
+            _ => rx.recv_timeout(RUNTIME_POLL),
+        };
+        match input {
             Ok(Input::Command(command)) => match command {
                 ViewerCommand::SelectDisplay(id) => actions(
                     session.switch_display(id, now_us(clock)),
@@ -1035,9 +1034,6 @@ fn run<D, F, S>(
                         send_control(
                             &mut writer,
                             ControlMessage::ClipboardSyncControl(ClipboardSyncControl { enabled }),
-                            &events,
-                            &dropped,
-                            &mut closing,
                         );
                     }
                     emit_clipboard_metadata(
@@ -1054,27 +1050,19 @@ fn run<D, F, S>(
                     );
                 }
                 ViewerCommand::SetPath(path) => telemetry.set_path(now_us(clock), path),
-                ViewerCommand::SetQuality(v) => send_control(
-                    &mut writer,
-                    ControlMessage::SetQuality(v),
-                    &events,
-                    &dropped,
-                    &mut closing,
-                ),
-                ViewerCommand::SendInput(v) => send_control(
-                    &mut writer,
-                    ControlMessage::InputEvent(v),
-                    &events,
-                    &dropped,
-                    &mut closing,
-                ),
-                ViewerCommand::SendReport(v) => send_control(
-                    &mut writer,
-                    ControlMessage::ViewerReport(v),
-                    &events,
-                    &dropped,
-                    &mut closing,
-                ),
+                ViewerCommand::SetQuality(_)
+                | ViewerCommand::SendInput(_)
+                | ViewerCommand::SendReport(_)
+                    if !connected => {}
+                ViewerCommand::SetQuality(v) => {
+                    send_control(&mut writer, ControlMessage::SetQuality(v))
+                }
+                ViewerCommand::SendInput(v) => {
+                    send_control(&mut writer, ControlMessage::InputEvent(v))
+                }
+                ViewerCommand::SendReport(v) => {
+                    send_control(&mut writer, ControlMessage::ViewerReport(v))
+                }
                 ViewerCommand::Close => {
                     actions(session.close(), &mut writer, &events, &dropped);
                     closing = true;
@@ -1087,6 +1075,16 @@ fn run<D, F, S>(
                 .as_ref()
                 .is_some_and(|active| active.generation == generation) =>
             {
+                if matches!(message, ControlMessage::HelloAck(_)) == connected {
+                    fail(
+                        &events,
+                        &dropped,
+                        "unexpected control message for handshake state",
+                    );
+                    closing = true;
+                    continue;
+                }
+                session.on_control_activity_at(now_us(clock));
                 match message {
                     ControlMessage::HelloAck(ack) => {
                         let mut a = session.on_hello_ack(ack.clone());
@@ -1136,7 +1134,6 @@ fn run<D, F, S>(
                             closing = true;
                         } else {
                             connected = true;
-                            handshake_deadline = None;
                             if !visible {
                                 let pause_already_requested = a.iter().any(|action| {
                                     matches!(
@@ -1177,9 +1174,6 @@ fn run<D, F, S>(
                                 ControlMessage::ClipboardSyncControl(ClipboardSyncControl {
                                     enabled: clipboard_enabled,
                                 }),
-                                &events,
-                                &dropped,
-                                &mut closing,
                             );
                             let now = now_us(clock);
                             telemetry.set_connection_state(now, ConnectionState::Connected);
@@ -1312,9 +1306,6 @@ fn run<D, F, S>(
                             nonce: v.nonce,
                             echo_ts_us: v.sender_ts_us,
                         }),
-                        &events,
-                        &dropped,
-                        &mut closing,
                     ),
                     ControlMessage::ClipboardUpdate(update) => {
                         if !connected
@@ -1422,7 +1413,9 @@ fn run<D, F, S>(
                         closing = true;
                     }
                     ControlMessage::Pong(v) => {
-                        let _ = telemetry.match_pong(v.nonce, v.echo_ts_us, now_us(clock));
+                        let now = now_us(clock);
+                        let _ = session.on_pong(v, now);
+                        let _ = telemetry.match_pong(v.nonce, v.echo_ts_us, now);
                     }
                     ControlMessage::Hello(_)
                     | ControlMessage::SwitchMonitor(_)
@@ -1447,7 +1440,6 @@ fn run<D, F, S>(
                 stop_control_reader(&mut active_control, &mut writer);
                 connected = false;
                 clipboard_enable_gate.store(false, Ordering::Release);
-                handshake_deadline = None;
                 topology = None;
                 video_ready = false;
                 resume_after_topology = visible && session_paused;
@@ -1537,6 +1529,15 @@ fn run<D, F, S>(
 
         let now = now_us(clock);
         let retry_actions = session.tick(now);
+        for action in &retry_actions {
+            match action {
+                ViewerAction::DisconnectTransport => writer = None,
+                ViewerAction::SendControl(ControlMessage::Ping(ping)) => {
+                    let _ = telemetry.record_ping(ping.nonce, ping.sender_ts_us, now);
+                }
+                _ => {}
+            }
+        }
         let reconnect_due = retry_actions
             .iter()
             .any(|action| matches!(action, ViewerAction::ReconnectTransport));
@@ -1549,24 +1550,7 @@ fn run<D, F, S>(
             );
             closing = true;
         }
-        if connected && now >= next_ping_us {
-            let ping = Ping {
-                nonce: ping_nonce,
-                sender_ts_us: now,
-            };
-            ping_nonce = ping_nonce.wrapping_add(1);
-            let _ = telemetry.record_ping(ping.nonce, ping.sender_ts_us, now);
-            send_control(
-                &mut writer,
-                ControlMessage::Ping(ping),
-                &events,
-                &dropped,
-                &mut closing,
-            );
-            next_ping_us =
-                now.saturating_add(u64::try_from(PING_INTERVAL.as_micros()).unwrap_or(u64::MAX));
-        }
-        telemetry.expire_pings(now, PING_TIMEOUT_US);
+        telemetry.expire_pings(now, racc_session::HEARTBEAT_TIMEOUT_US);
         if connected {
             if let Some(update) = clipboard_sync.tick(now / 1_000) {
                 let wire_sequence = update.seq as u32;
@@ -1593,7 +1577,7 @@ fn run<D, F, S>(
                                 byte_len,
                                 ClipboardTransferStatus::Sent,
                             ),
-                            Some(Err(error)) => {
+                            Some(Err(_)) => {
                                 emit_clipboard_metadata(
                                     &clipboard_metadata,
                                     &dropped,
@@ -1602,8 +1586,7 @@ fn run<D, F, S>(
                                     byte_len,
                                     ClipboardTransferStatus::Disabled,
                                 );
-                                fail(&events, &dropped, &error.to_string());
-                                closing = true;
+                                writer = None;
                             }
                             None => {}
                         }
@@ -1634,13 +1617,7 @@ fn run<D, F, S>(
                         decode_ms_p95,
                         dropped_frames,
                     );
-                    send_control(
-                        &mut writer,
-                        ControlMessage::ViewerReport(report),
-                        &events,
-                        &dropped,
-                        &mut closing,
-                    );
+                    send_control(&mut writer, ControlMessage::ViewerReport(report));
                 }
             }
             next_telemetry_us = now
@@ -1743,7 +1720,7 @@ fn control_reader(
     generation: u64,
 ) {
     while !stop.load(Ordering::Acquire) {
-        match reader.recv() {
+        match reader.recv_poll() {
             Ok(message) => {
                 if !send_reader_input(
                     &tx,
@@ -2090,19 +2067,9 @@ fn actions(
 ) {
     for action in list {
         match action {
-            ViewerAction::SendControl(v) => {
-                if let Some(writer) = writer.as_mut() {
-                    if let Err(e) = writer.send(&v) {
-                        fail(events, dropped, &e.to_string());
-                    }
-                }
-            }
+            ViewerAction::SendControl(v) => send_control(writer, v),
             ViewerAction::ForwardInput(input) => {
-                if let Some(writer) = writer.as_mut() {
-                    if let Err(e) = writer.send(&ControlMessage::InputEvent(input)) {
-                        fail(events, dropped, &e.to_string());
-                    }
-                }
+                send_control(writer, ControlMessage::InputEvent(input))
             }
             ViewerAction::Event(v) => emit(events, dropped, ViewerRuntimeEvent::Session(v)),
             ViewerAction::ResetDecoder { .. } => {}
@@ -2115,17 +2082,10 @@ fn actions(
         }
     }
 }
-fn send_control(
-    writer: &mut Option<ControlWriteHalf>,
-    message: ControlMessage,
-    events: &SyncSender<ViewerRuntimeEvent>,
-    dropped: &AtomicU64,
-    closing: &mut bool,
-) {
-    if let Some(writer) = writer.as_mut() {
-        if let Err(e) = writer.send(&message) {
-            fail(events, dropped, &e.to_string());
-            *closing = true;
+fn send_control(writer: &mut Option<ControlWriteHalf>, message: ControlMessage) {
+    if let Some(stream) = writer.as_mut() {
+        if stream.send(&message).is_err() {
+            *writer = None;
         }
     }
 }
@@ -2666,6 +2626,115 @@ mod tests {
         );
         runtime.close().expect("close runtime");
         host.join().expect("host join").expect("host protocol");
+    }
+
+    #[test]
+    fn live_heartbeats_keep_viewer_connected_then_silence_retires_the_socket() {
+        let address = SocketAddr::from(([127, 0, 0, 1], 0));
+        let policy = BindPolicy::TestOnlyLoopback;
+        let listener = ControlListener::bind(
+            address,
+            policy,
+            ControlSettings {
+                read_timeout: Some(Duration::from_millis(250)),
+                ..ControlSettings::default()
+            },
+        )
+        .expect("listener");
+        let config = ViewerRuntimeConfig::new(
+            listener.local_addr().expect("address"),
+            address,
+            "viewer-test",
+            OsType::Windows,
+        );
+        let mut runtime = ViewerRuntime::spawn_policy_with_decoder_factory(
+            config,
+            || Ok(FakeDecoder::new()),
+            Sink(Arc::new(Mutex::new(None))),
+            policy,
+        )
+        .expect("runtime");
+        let (mut host, _) = listener.accept().expect("accept");
+        let ack = ControlMessage::HelloAck(HelloAck {
+            protocol_version: PROTOCOL_VERSION,
+            status: HelloStatus::Ok,
+            device_name: "fake host".to_owned(),
+            os: OsType::Windows,
+            app_version: "test".to_owned(),
+            codecs: 1,
+            max_height: 1080,
+            features: 0,
+            host_cpu_cores: 8,
+        });
+        assert!(matches!(host.recv(), Ok(ControlMessage::Hello(_))));
+        host.send(&ack).expect("ack");
+        host.send(&ControlMessage::TopologyAnnounce(topology()))
+            .expect("topology");
+
+        let start = Instant::now();
+        let mut replies = 0;
+        let mut reconnecting = false;
+        while start.elapsed() < Duration::from_secs(15) {
+            match host.recv() {
+                Ok(ControlMessage::Ping(ping)) if replies < 6 => {
+                    host.send(&ControlMessage::Pong(Pong {
+                        nonce: ping.nonce,
+                        echo_ts_us: ping.sender_ts_us,
+                    }))
+                    .expect("pong");
+                    replies += 1;
+                }
+                Ok(_) | Err(racc_net::ControlError::Timeout) => {}
+                Err(racc_net::ControlError::Closed) => break,
+                Err(error) => panic!("receive: {error}"),
+            }
+            for event in runtime.poll_events(64).expect("events") {
+                if matches!(
+                    event,
+                    ViewerRuntimeEvent::Session(SessionEvent::Reconnecting)
+                ) {
+                    assert_eq!(replies, 6, "healthy viewer disconnected");
+                    reconnecting = true;
+                }
+            }
+        }
+        assert_eq!(replies, 6);
+        assert!(
+            start.elapsed() >= Duration::from_secs(10),
+            "duplicate heartbeat or early timeout"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "silent socket was retained"
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let events = runtime.poll_events(64).expect("events");
+            reconnecting |= events.iter().any(|event| {
+                matches!(
+                    event,
+                    ViewerRuntimeEvent::Session(SessionEvent::Reconnecting)
+                )
+            });
+            if reconnecting {
+                break;
+            }
+            thread::yield_now();
+        }
+        assert!(reconnecting);
+        let (mut retry, _) = listener.accept().expect("retry");
+        assert!(matches!(retry.recv(), Ok(ControlMessage::Hello(_))));
+        retry.send(&ack).expect("retry ack");
+        retry
+            .send(&ControlMessage::TopologyAnnounce(topology()))
+            .expect("retry topology");
+        expect_host_control(
+            &mut retry,
+            Instant::now() + Duration::from_secs(2),
+            |message| matches!(message, ControlMessage::ClipboardSyncControl(_)),
+        )
+        .expect("session restored");
+        runtime.close().expect("close runtime");
     }
 
     #[test]
