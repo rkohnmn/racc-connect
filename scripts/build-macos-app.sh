@@ -1,14 +1,17 @@
+#!/usr/bin/env bash
 # Build an installable .app bundle on macOS. Never run this on another OS.
 set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-if [[ "$(uname -s)" != Darwin ]]; then echo 'Run this script on macOS.' >&2; exit 2; fi
+if [[ "$(uname -s)" != Darwin || "$(uname -m)" != x86_64 ]]; then echo 'Run this script on Intel macOS.' >&2; exit 2; fi
 cd "$ROOT"
 VERSION="$(cargo metadata --no-deps --format-version 1 --locked --offline | python3 -c 'import json,sys; m=json.load(sys.stdin); print(next(p["version"] for p in m["packages"] if p["name"]=="racc-app"))')"
 TARGET="x86_64-apple-darwin"
-cargo build --release --locked --target "$TARGET" -p racc-app -p racc-host-agent
-APP="$ROOT/dist/Racc Connect.app"
+bash scripts/build-release.sh
+FINAL="$ROOT/dist/Racc Connect.app"
+if [[ -L "$FINAL" || -L "$ROOT/dist" ]]; then echo 'Refusing linked output.' >&2; exit 1; fi
+PENDING="$(mktemp -d "$ROOT/dist/.bundle.XXXXXXXX")"
+APP="$PENDING/Racc Connect.app"
 CONTENTS="$APP/Contents"
-rm -rf "$APP"
 mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources"
 cp "$ROOT/target/$TARGET/release/racc-app" "$CONTENTS/MacOS/racc-app"
 cp "$ROOT/target/$TARGET/release/racc-host-agent" "$CONTENTS/MacOS/racc-host-agent"
@@ -27,6 +30,7 @@ cat > "$CONTENTS/Info.plist" <<PLIST
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>$VERSION</string>
 <key>CFBundleVersion</key><string>$VERSION</string>
+<key>LSMinimumSystemVersion</key><string>12.0</string>
 <key>LSUIElement</key><false/>
 <key>NSScreenCaptureUsageDescription</key><string>Racc Connect needs Screen Recording access to share this Mac's display.</string>
 <key>NSAccessibilityUsageDescription</key><string>Racc Connect needs Accessibility access to send remote keyboard and mouse input.</string>
@@ -36,9 +40,14 @@ PLIST
 codesign --force --deep --sign - "$APP"
 codesign --verify --deep --strict "$APP"
 plutil -lint "$CONTENTS/Info.plist"
-APP_ARCHIVE="$ROOT/dist/racc-connect-$VERSION-macos-x64-app.zip"
-mkdir -p "$ROOT/dist"
-rm -f "$APP_ARCHIVE"
+APP_ARCHIVE="$PENDING/racc-connect-$VERSION-macos-x64-app.zip"
 ditto -c -k --keepParent --sequesterRsrc "$APP" "$APP_ARCHIVE"
 python3 scripts/write_sha256.py "$APP_ARCHIVE"
-printf 'Created %s and %s for version %s (ad-hoc signed; personal testing only).\n' "$APP" "$APP_ARCHIVE" "$VERSION"
+if [[ -e "$FINAL" ]]; then mv "$FINAL" "$PENDING/previous.app"; fi
+if ! mv "$APP" "$FINAL"; then
+  if [[ -d "$PENDING/previous.app" ]]; then mv "$PENDING/previous.app" "$FINAL"; fi
+  exit 1
+fi
+mv "$APP_ARCHIVE" "$APP_ARCHIVE.sha256" "$ROOT/dist/"
+rm -rf "$PENDING"
+printf 'Created %s and its ZIP for version %s (ad-hoc signed, private testing only).\n' "$FINAL" "$VERSION"

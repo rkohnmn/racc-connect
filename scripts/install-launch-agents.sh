@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 # Install or remove the per-user Racc Connect app and host LaunchAgents on macOS.
 # This script mutates only the current user's LaunchAgents and is intended for human use.
 set -euo pipefail
@@ -8,6 +9,10 @@ HOST_PATH="${3:-}"
 APP_LABEL='com.racc.connect'
 HOST_LABEL='com.racc.connect.host-agent'
 AGENTS="$HOME/Library/LaunchAgents"
+if [[ -L "$AGENTS" || -L "$AGENTS/$APP_LABEL.plist" || -L "$AGENTS/$HOST_LABEL.plist" ]]; then
+  echo 'Refusing to modify linked LaunchAgents.' >&2
+  exit 1
+fi
 if [[ "$MODE" == --disable ]]; then
   launchctl bootout "gui/$(id -u)" "$AGENTS/$APP_LABEL.plist" 2>/dev/null || true
   launchctl bootout "gui/$(id -u)" "$AGENTS/$HOST_LABEL.plist" 2>/dev/null || true
@@ -21,7 +26,7 @@ elif [[ "$MODE" != --enable || -z "$APP_PATH" || -z "$HOST_PATH" ]]; then
   echo 'Usage: install-launch-agents.sh --enable <racc-app-path> <racc-host-agent-path> | --host-only <racc-host-agent-path> | --disable' >&2
   exit 2
 fi
-if [[ ( "$MODE" == --enable && ! -x "$APP_PATH" ) || ! -x "$HOST_PATH" ]]; then
+if [[ ( "$MODE" == --enable && ( ! -f "$APP_PATH" || ! -x "$APP_PATH" || "$APP_PATH" != /* ) ) || ! -f "$HOST_PATH" || ! -x "$HOST_PATH" || "$HOST_PATH" != /* ]]; then
   echo 'The requested executable paths must exist and be executable.' >&2
   exit 2
 fi

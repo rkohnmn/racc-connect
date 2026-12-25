@@ -2,7 +2,7 @@ $ErrorActionPreference = 'Stop'
 Set-Location (Join-Path $PSScriptRoot '..')
 
 foreach ($package in @('racc-app', 'racc-host-agent')) {
-    $tree = & cargo tree --edges normal,build,features --target all --package $package
+    $tree = & cargo tree --locked --edges normal,build,features --target all --package $package
     if ($LASTEXITCODE -ne 0) {
         exit $LASTEXITCODE
     }
