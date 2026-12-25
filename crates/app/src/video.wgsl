@@ -25,13 +25,58 @@ fn vs_main(@builtin(vertex_index) index: u32) -> VertexOutput {
     var coords = array<vec2<f32>, 3>(vec2<f32>(0.0, 1.0), vec2<f32>(2.0, 1.0), vec2<f32>(0.0, -1.0));
     var output: VertexOutput; output.position = vec4<f32>(positions[index], 0.0, 1.0); output.uv = coords[index]; return output;
 }
+// Synthetic frames only. A moving dusk landscape gives each demo display
+// its own horizon, with visible motion even at a small preview size.
+fn demo_hash(p: vec2<f32>) -> f32 {
+    let q = fract(p * vec2<f32>(0.1031, 0.11369));
+    let n = q + dot(q, q.yx + vec2<f32>(19.19));
+    return fract(n.x * n.y);
+}
+fn demo_ridge(x: f32, offset: f32) -> f32 {
+    let u = x + offset;
+    return 0.067*sin(7.0*u) + 0.035*sin(16.1*u) + 0.023*sin(27.0*u)
+        + 0.009*sin(68.0*u) + 0.003*sin(123.5*u);
+}
+fn demo_landscape(uv: vec2<f32>, aspect: f32) -> vec3<f32> {
+    let t = f32(video.frame_number % 10800u) / 30.0;
+    let seed = f32(video.seed % 31u) / 31.0;
+    let p = vec2<f32>((uv.x-0.5)*aspect,uv.y);
+    let sun = vec2<f32>(0.13*aspect,0.43);
+    let r = distance(p,sun);
+    let sky = mix(vec3<f32>(0.012,0.017,0.085),vec3<f32>(0.25,0.145,0.61),smoothstep(0.0,0.52,p.y));
+    var c = mix(sky,vec3<f32>(1.0,0.34,0.32),smoothstep(0.27,0.67,p.y));
+    c += vec3<f32>(0.54,0.16,0.08)*exp(-5.0*r);
+    let star = p*49.0;
+    let h = demo_hash(floor(star));
+    let d = length(fract(star)-vec2<f32>(0.18+0.64*fract(h*51.0),0.18+0.64*fract(h*75.0)));
+    c += vec3<f32>(0.68,0.76,1.0)*step(0.88,h)*(1.0-smoothstep(0.01,0.115,d))*(0.65+0.35*sin(h*600.0+2.0*t))*(1.0-smoothstep(0.2,0.4,p.y));
+    c = mix(c,vec3<f32>(1.0,0.83,0.57),1.0-smoothstep(0.106,0.109,r));
+    let depth = max(0.0,p.y-0.68);
+    let wave = sin(155.0*p.y + 2.4*t + 4.0*sin(p.x*23.0 + t));
+    let x = p.x+depth*0.067*wave;
+    let y = 0.68-abs(p.y-0.68);
+    for (var i = 0; i < 4; i++) {
+        let k = f32(i);
+        let ridge = 0.53 + k*0.059 - abs(x-sun.x)*0.105 + demo_ridge(x+0.018*sin(t*0.35+k),seed+k*4.5);
+        let shade = mix(vec3<f32>(0.34,0.126,0.44),vec3<f32>(0.026,0.019,0.116),k/3.0);
+        c = mix(c,shade*(1.0+1.8*(y-ridge)),smoothstep(ridge-0.002,ridge+0.002,y));
+    }
+    if p.y > 0.68 {
+        c = mix(c,vec3<f32>(0.07,0.052,0.245),0.45);
+        let ripple = demo_hash(vec2<f32>(floor(p.x*31.0+wave),floor(p.y*220.0)));
+        c += vec3<f32>(1.0,0.42,0.17)*exp(-abs(x-sun.x)*10.0)*(0.20+0.8*step(0.73,ripple))*(1.0-depth);
+        c += vec3<f32>(0.04,0.04,0.09)*ripple;
+    }
+    let near = 0.94 - 0.29*abs(p.x) + demo_ridge(p.x+0.03*sin(t*0.35),2.4+seed);
+    return mix(c,vec3<f32>(0.006,0.006,0.036),smoothstep(near-0.002,near+0.002,p.y));
+}
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let pixel = input.uv * video.panel_size;
     let local = pixel - video.content_origin;
     let size = max(video.content_size, vec2<f32>(1.0, 1.0));
     let inside = all(local >= vec2<f32>(0.0, 0.0)) && all(local < size);
-    if !inside { return vec4<f32>(0.025, 0.030, 0.045, 1.0); }
+    if !inside { return vec4<f32>(0.003, 0.004, 0.008, 1.0); }
     let uv = local / size;
     var color: vec3<f32>;
     if video.frame_kind == 1u {
@@ -48,15 +93,9 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
             y + 1.8556 * cb
         ), vec3<f32>(0.0), vec3<f32>(1.0));
     } else if video.frame_kind == 2u {
-        let phase = f32(video.frame_number % 120u) / 120.0;
-        let moving_bar = abs(uv.x - phase) < 0.035;
-        let grid = fract(uv.x * 12.0) < 0.015 || fract(uv.y * 8.0) < 0.015;
-        let tint = f32(video.seed % 17u) / 200.0;
-        color = vec3<f32>(0.10 + tint, 0.17 + uv.y * 0.18, 0.34 + uv.x * 0.16);
-        if grid { color *= 0.72; }
-        if moving_bar { color = vec3<f32>(0.54, 0.43, 0.98); }
+        color = demo_landscape(uv, size.x / size.y);
     } else {
-        color = vec3<f32>(0.025, 0.030, 0.045);
+        color = vec3<f32>(0.003, 0.004, 0.008);
     }
 
     if video.cursor_visible != 0u {

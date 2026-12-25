@@ -1,5 +1,7 @@
 //! Desktop UI shell driven by deterministic fake devices in `--fake` mode.
 mod design;
+mod icons;
+use icons::{icon, Icon};
 mod focus_button;
 mod live;
 mod local_host;
@@ -10,6 +12,7 @@ mod macos_host_ipc;
 pub mod settings;
 mod single_instance;
 mod tray;
+mod trends;
 mod view_model;
 mod viewer_cursor;
 mod viewer_keys;
@@ -283,6 +286,11 @@ fn main() -> iced::Result {
         App::view,
     )
     .subscription(App::subscription)
+    .default_font(iced::Font::with_name(if cfg!(windows) {
+        "Segoe UI"
+    } else {
+        "Helvetica Neue"
+    }))
     .title(window_title)
     .theme(app_theme)
     .window(window_settings);
@@ -364,6 +372,10 @@ fn preference_from_quality(quality: QualityPreset) -> QualityPreference {
 
 #[derive(Debug, Clone)]
 enum Message {
+    DismissNotice,
+    ToggleMonitors,
+    Tab(trends::Tab),
+    Range(u8),
     Action(UserAction),
     SetCaptureReleaseHotkey(String),
     SetClipboardPreference(bool),
@@ -393,6 +405,10 @@ enum Message {
 }
 
 struct App {
+    monitors_open: bool,
+    history: trends::History,
+    tab: trends::Tab,
+    range: u8,
     core: AppBackend,
     local_host_worker: Option<LocalHostWorker>,
     frame_source: Arc<dyn FrameSource>,
@@ -648,6 +664,10 @@ impl App {
         }
         let tray = PlatformTrayController::new();
         Self {
+            monitors_open: false,
+            history: Default::default(),
+            tab: Default::default(),
+            range: 15,
             core,
             local_host_worker,
             show_requests,
@@ -697,7 +717,25 @@ impl App {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::DismissNotice => self.model.notification = None,
+            Message::ToggleMonitors => self.monitors_open = !self.monitors_open,
+            Message::Tab(tab) => {
+                self.tab = tab;
+                self.model.telemetry_sidebar_collapsed = false;
+            }
+            Message::Range(range) => self.range = range,
             Message::Action(action) => {
+                if matches!(
+                    action,
+                    UserAction::SelectDisplay(_) | UserAction::SelectDevice(_) | UserAction::Home
+                ) {
+                    self.monitors_open = false;
+                }
+                let exit_fullscreen = self.fullscreen
+                    && matches!(
+                        action,
+                        UserAction::Disconnect | UserAction::Home | UserAction::Settings
+                    );
                 let hide = matches!(&action, UserAction::SetVisible(false));
                 let toggled_clipboard_preference =
                     self.core.is_live() && matches!(&action, UserAction::ToggleClipboardSync);
@@ -709,6 +747,9 @@ impl App {
                 self.sync_settings_from_model();
                 self.tray.set_hosting(self.model.core.hosting_enabled);
                 self.persist_settings_if_dirty();
+                if exit_fullscreen {
+                    return self.update(Message::ToggleFullscreen);
+                }
                 if hide {
                     return self.hide_to_tray();
                 }
@@ -835,6 +876,11 @@ impl App {
                 self.sync_settings_from_model();
                 self.persist_settings_if_dirty();
 
+                self.history.record(
+                    self.model.core.selected_device.as_ref(),
+                    &self.model.core.telemetry,
+                    Instant::now(),
+                );
                 if self.measurement_ready
                     && self.measurement_secs.is_some_and(|limit| {
                         self.measurement_started.elapsed() >= Duration::from_secs(limit)
@@ -1131,7 +1177,7 @@ impl App {
         {
             self.release_input_devices();
         }
-        let disconnected = live && matches!(&action, UserAction::Disconnect);
+
         let commands = self.model.reduce_action(action);
         self.sync_viewer_input_state();
         self.sync_cursor_target();
@@ -1145,12 +1191,6 @@ impl App {
                 continue;
             }
             self.send_or_defer_ui_command(command);
-        }
-        if disconnected {
-            self.model.overlay = SessionOverlay::Error(
-                "Session closed. Use --connect to start another session.".to_owned(),
-            );
-            self.sync_viewer_input_state();
         }
     }
 
@@ -1315,6 +1355,7 @@ impl App {
 
     fn live_input_ready(&self) -> bool {
         self.core.is_live()
+            && self.model.page == Page::Session
             && self.model.core.visible
             && self.model.core.selected_device.is_some()
             && self.model.core.selected_display.is_some()
@@ -1395,7 +1436,7 @@ impl App {
 
         let connected = self.model.core.telemetry.session.connection_state
             == racc_telemetry::ConnectionState::Connected;
-        let visible = self.model.core.visible;
+        let visible = self.model.core.visible && self.model.page == Page::Session;
         let paused = !matches!(&self.model.overlay, SessionOverlay::None);
         let focused = self.window_focused;
         let mode = if self.model.keyboard_capture || self.model.mouse_capture {
@@ -1744,131 +1785,208 @@ impl App {
             self.fake_idle,
             debug_latency_key,
         );
+        let preferences = matches!(self.model.page, Page::Home | Page::Settings).then(|| {
+            hash_dependency(&(
+                keys.device_sidebar,
+                &self.settings.capture_release_hotkey,
+                self.settings.clipboard_enabled,
+                self.settings.swap_ctrl_command,
+                self.settings.autostart_enabled,
+                self.model.autostart_enabled,
+            ))
+        });
+        let workspace = container(iced::widget::lazy(
+            (
+                keys.workspace,
+                preferences,
+                widths.workspace >= tokens::TOOLBAR_BREAKPOINT,
+                self.monitors_open,
+                self.model.mouse_capture,
+                self.model.mouse_capture_active,
+                self.model.core.telemetry.session.connection_state,
+                self.model.core.telemetry.session.fps.to_bits(),
+            ),
+            |_| self.workspace().width(Fill),
+        ))
+        .width(Fill)
+        .height(Fill);
+        if self.fullscreen && self.model.page == Page::Session {
+            return workspace.into();
+        }
         row![
-            iced::widget::lazy(keys.rail, |_| self.device_rail()),
-            iced::widget::lazy(keys.device_sidebar, move |_| {
-                self.device_sidebar().width(widths.device_sidebar)
-            }),
-            iced::widget::lazy(keys.workspace, |_| self.workspace().width(Fill)),
-            iced::widget::lazy(keys.telemetry_sidebar, move |_| {
-                self.telemetry_sidebar().width(widths.telemetry)
-            })
+            iced::widget::lazy(
+                (
+                    keys.rail,
+                    self.model.core.telemetry.session.connection_state
+                ),
+                |_| self.device_rail()
+            ),
+            iced::widget::lazy(
+                (
+                    keys.device_sidebar,
+                    self.tab,
+                    self.model.telemetry_sidebar_collapsed,
+                    self.model.core.telemetry.session.connection_state,
+                    self.live_input_ready()
+                ),
+                move |_| { self.device_sidebar().width(widths.device_sidebar) }
+            ),
+            workspace,
+            iced::widget::lazy(
+                (
+                    keys.telemetry_sidebar,
+                    self.tab,
+                    self.range,
+                    if self.model.telemetry_sidebar_collapsed {
+                        0
+                    } else {
+                        self.history.revision
+                    }
+                ),
+                move |_| { self.telemetry_sidebar().width(widths.telemetry) }
+            )
         ]
+        .width(Fill)
         .height(Fill)
         .into()
     }
 
     fn device_rail(&self) -> Element<'static, Message> {
-        let home = tooltip(
-            action_button(
-                "⌂",
-                Some(Message::Action(UserAction::Home)),
-                self.model.page == Page::Home,
-            ),
-            text("Home"),
-            iced::widget::tooltip::Position::Right,
+        let home = icon_button(
+            Icon::Home,
+            "Home",
+            Some(Message::Action(UserAction::Home)),
+            self.model.page == Page::Home,
         );
-        let mut rail = column![home, divider_label("DEVICES")]
-            .spacing(tokens::SPACE_2)
+        let mut peers = column![]
+            .spacing(tokens::SPACE_3)
             .align_x(iced::Alignment::Center);
         for device in &self.model.core.devices {
-            let action = (device.online && device.host_capable)
-                .then(|| Message::Action(UserAction::SelectDevice(device.id.clone())));
-            let initial = device
-                .name
-                .chars()
-                .next()
-                .unwrap_or('D')
-                .to_uppercase()
-                .to_string();
-            let status_color = if device.online {
+            let selected = self.model.core.selected_device.as_ref() == Some(&device.id)
+                && self.model.page == Page::Session;
+            let active = self.model.core.selected_device.as_ref() == Some(&device.id)
+                && self.model.core.telemetry.session.connection_state
+                    == racc_telemetry::ConnectionState::Connected;
+            let action = if active {
+                Some(Message::Action(UserAction::Session))
+            } else {
+                (device.online && device.host_capable)
+                    .then(|| Message::Action(UserAction::SelectDevice(device.id.clone())))
+            };
+            let initials = monogram(&device.name);
+            let color = if device.online {
                 tokens::ONLINE
             } else {
                 tokens::OFFLINE
             };
-            let selected = self.model.core.selected_device.as_ref() == Some(&device.id);
-            let indicator_color = if selected {
-                tokens::ACCENT
+            let avatar = container(strong(initials, tokens::SUBHEAD).color(if device.online {
+                tokens::TEXT
             } else {
-                Color::TRANSPARENT
-            };
-            let indicator = container(iced::widget::Space::new().width(Fill).height(Fill))
+                tokens::MUTED
+            }))
+            .center_x(tokens::DEVICE_TILE_SIZE)
+            .center_y(tokens::DEVICE_TILE_SIZE)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(if selected {
+                    tokens::ACCENT_FILL
+                } else {
+                    tokens::CARD
+                })),
+                border: Border {
+                    radius: if selected {
+                        tokens::RADIUS_LARGE
+                    } else {
+                        tokens::DEVICE_TILE_SIZE / 2.
+                    }
+                    .into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            let badge = container(dot(color))
+                .width(Fill)
+                .height(Fill)
+                .align_right(Fill)
+                .align_bottom(Fill);
+            let tile = iced::widget::stack![avatar, badge]
+                .width(tokens::DEVICE_TILE_SIZE)
+                .height(tokens::DEVICE_TILE_SIZE);
+            let tile = action_button_widget(
+                tile,
+                action,
+                false,
+                format!("device:{}", device.id.as_str()),
+            );
+            let marker = container(iced::widget::Space::new())
                 .width(tokens::RAIL_INDICATOR_WIDTH)
-                .height(tokens::DEVICE_TILE_SIZE)
-                .style(move |_theme: &Theme| container::Style {
-                    background: Some(Background::Color(indicator_color)),
+                .height(tokens::TITLE_SIZE)
+                .style(move |_| container::Style {
+                    background: selected.then_some(Background::Color(tokens::TEXT)),
                     ..Default::default()
                 });
-            let badge = container(
-                column![
-                    text(initial).size(tokens::HEADER_SIZE),
-                    text("●").size(tokens::META_SIZE).color(status_color),
+            peers = peers.push(
+                row![
+                    marker,
+                    tooltip(
+                        tile,
+                        text(format!(
+                            "{} · {}",
+                            device.name,
+                            if device.online { "Online" } else { "Offline" }
+                        )),
+                        iced::widget::tooltip::Position::Right
+                    )
+                    .style(panel_style(tokens::CARD))
+                    .gap(tokens::SPACE_2)
+                    .padding(tokens::SPACE_2)
                 ]
-                .spacing(tokens::SPACE_1)
-                .align_x(iced::Alignment::Center),
-            )
-            .width(tokens::DEVICE_TILE_SIZE - tokens::RAIL_INDICATOR_WIDTH)
-            .height(tokens::DEVICE_TILE_SIZE)
-            .center_x(Fill)
-            .center_y(Fill)
-            .style(panel_style(if selected {
-                tokens::ACCENT_WASH
-            } else {
-                tokens::CARD
-            }));
-            let tile = row![indicator, badge].align_y(iced::Alignment::Center);
-            rail = rail.push(tooltip(
-                action_button_widget(tile, action, selected, format!("device:{:?}", device.id)),
-                text(device.name.clone()),
-                iced::widget::tooltip::Position::Right,
-            ));
+                .align_y(iced::Alignment::Center),
+            );
         }
-        rail = rail
-            .push(tooltip(
-                action_button(
-                    "＋",
-                    Some(Message::Action(UserAction::DiscoverDevices)),
-                    false,
-                ),
-                text("Discover devices"),
-                iced::widget::tooltip::Position::Right,
-            ))
-            .push(iced::widget::Space::new().height(Fill))
-            .push(tooltip(
-                action_button(
-                    "◉",
+        peers = peers.push(icon_button(
+            Icon::Plus,
+            "Discover devices",
+            Some(Message::Action(UserAction::DiscoverDevices)),
+            false,
+        ));
+        container(
+            column![
+                home,
+                iced::widget::rule::horizontal(tokens::BORDER_WIDTH),
+                scrollable(peers).height(Fill).style(scroll_style),
+                icon_button(
+                    Icon::Monitor,
+                    "Session",
                     Some(Message::Action(UserAction::Session)),
-                    self.model.page == Page::Session,
-                ),
-                text("Session"),
-                iced::widget::tooltip::Position::Right,
-            ));
-        container(rail)
-            .width(tokens::DEVICE_RAIL_WIDTH)
-            .height(Fill)
-            .padding(tokens::SPACE_2)
-            .style(panel_style(tokens::RAIL))
-            .into()
+                    self.model.page == Page::Session
+                )
+            ]
+            .align_x(iced::Alignment::Center)
+            .spacing(tokens::SPACE_3),
+        )
+        .width(tokens::DEVICE_RAIL_WIDTH)
+        .height(Fill)
+        .padding([tokens::SPACE_3, tokens::SPACE_1])
+        .style(panel_style(tokens::RAIL))
+        .into()
     }
     fn device_sidebar(&self) -> iced::widget::Container<'static, Message> {
         if self.model.device_sidebar_collapsed {
             return container(
                 column![
-                    tooltip(
-                        action_button(
-                            "›",
-                            Some(Message::Action(UserAction::ToggleDeviceSidebar)),
-                            false,
-                        ),
-                        text("Expand devices"),
-                        iced::widget::tooltip::Position::Right,
+                    icon_button(
+                        Icon::Next,
+                        "Expand devices",
+                        Some(Message::Action(UserAction::ToggleDeviceSidebar)),
+                        false
                     ),
+                    iced::widget::Space::new().height(Fill),
                     compact_local_panel(&self.model, self.core.is_live(), self.live_input_ready()),
                 ]
                 .spacing(tokens::SPACE_2),
             )
             .height(Fill)
-            .padding(tokens::SPACE_2)
+            .padding(tokens::SPACE_1)
             .style(panel_style(tokens::SIDEBAR));
         }
         let selected = self.selected_device();
@@ -1925,43 +2043,32 @@ impl App {
             }
             for display in &device.displays {
                 let is_selected = self.model.core.selected_display == Some(display.id);
-                let availability = if display.available {
-                    "Available"
+                let info = if display.available {
+                    format!(
+                        "{}×{} · {:.0} Hz · {:.0}%",
+                        display.width_px,
+                        display.height_px,
+                        display.refresh_mhz as f32 / 1000.,
+                        display.scale_milli as f32 / 10.
+                    )
                 } else {
-                    "Unavailable"
+                    "Unavailable".into()
                 };
-                let info = format!(
-                    "{}×{}  ·  {:.0} Hz  ·  {:.0}%  ·  {availability}",
-                    display.width_px,
-                    display.height_px,
-                    display.refresh_mhz as f32 / 1_000.0,
-                    100.0 * display.scale_milli as f32 / 1_000.0,
-                );
-                let marker_color = if is_selected {
-                    tokens::ACCENT
-                } else {
-                    Color::TRANSPARENT
-                };
-                let marker = container(iced::widget::Space::new().width(Fill).height(Fill))
-                    .width(tokens::RAIL_INDICATOR_WIDTH)
-                    .height(tokens::DEVICE_TILE_SIZE)
-                    .style(move |_theme: &Theme| container::Style {
-                        background: Some(Background::Color(marker_color)),
-                        ..Default::default()
-                    });
                 let item = row![
-                    marker,
+                    icon(
+                        Icon::Monitor,
+                        if is_selected {
+                            tokens::ACCENT
+                        } else {
+                            tokens::MUTED
+                        }
+                    ),
                     column![
-                        text(display.name.clone()).size(tokens::BODY_SIZE),
-                        text(info)
-                            .size(tokens::META_SIZE)
-                            .color(if display.available {
-                                tokens::MUTED
-                            } else {
-                                tokens::OFFLINE
-                            }),
+                        strong(display.name.clone(), tokens::BODY_SIZE),
+                        muted_text(&info)
                     ]
-                    .spacing(tokens::SPACE_1),
+                    .spacing(tokens::SPACE_1)
+                    .width(Fill)
                 ]
                 .spacing(tokens::SPACE_2)
                 .align_y(iced::Alignment::Center);
@@ -1983,33 +2090,36 @@ impl App {
             |device| device.name.clone(),
         );
         let is_online = selected.is_some_and(|device| device.online);
-        let header = container(
+        let header = row![
             column![
+                strong(selected_name, tokens::BODY_SIZE),
                 row![
-                    section_label("DEVICE"),
-                    iced::widget::Space::new().width(Fill),
-                    status_pill(
-                        if is_online { "ONLINE" } else { "OFFLINE" },
-                        if is_online {
-                            tokens::ONLINE
-                        } else {
-                            tokens::OFFLINE
-                        },
-                    ),
-                    action_button(
-                        "‹",
-                        Some(Message::Action(UserAction::ToggleDeviceSidebar)),
-                        false,
-                    ),
+                    dot(if is_online {
+                        tokens::ONLINE
+                    } else {
+                        tokens::MUTED
+                    }),
+                    muted_text(if is_online {
+                        "Online"
+                    } else if selected.is_some() {
+                        "Offline"
+                    } else {
+                        "Select a computer"
+                    })
                 ]
+                .align_y(iced::Alignment::Center)
                 .spacing(tokens::SPACE_1)
-                .align_y(iced::Alignment::Center),
-                text(selected_name).size(tokens::HEADER_SIZE),
             ]
-            .spacing(tokens::SPACE_1),
-        )
-        .padding(tokens::SPACE_3)
-        .style(panel_style(tokens::SURFACE));
+            .spacing(tokens::SPACE_1)
+            .width(Fill),
+            icon_button(
+                Icon::Back,
+                "Collapse devices",
+                Some(Message::Action(UserAction::ToggleDeviceSidebar)),
+                false
+            )
+        ]
+        .align_y(iced::Alignment::Center);
         let live = self.core.is_live();
         let can_capture = !live || self.live_input_ready();
         let remote_control_enabled =
@@ -2022,142 +2132,95 @@ impl App {
         } else {
             Some(Message::Action(UserAction::ToggleRemoteDesktop))
         };
-        let clipboard_status = if live {
-            if !self.core.clipboard_available() {
-                "Clipboard adapter unavailable".to_owned()
-            } else if self.model.core.clipboard_sync_enabled {
-                "Text sync enabled for this session".to_owned()
+        let enabled = self.core.clipboard_available() && self.model.core.clipboard_sync_enabled;
+        let capture = |active, armed| {
+            if active {
+                "Active"
+            } else if armed && live {
+                "Armed"
+            } else if armed {
+                "On"
             } else {
-                "Text sync disabled for this session".to_owned()
+                "Off"
             }
-        } else {
-            self.model.clipboard_status.clone()
         };
-        let clipboard_last_sync = self.model.clipboard_last_sync_label();
-        let control_items = column![
-            action_button(
-                if live {
-                    if self.model.keyboard_capture_active {
-                        "Keyboard capture  ·  active"
-                    } else if self.model.keyboard_capture {
-                        "Keyboard capture  ·  armed"
+        let mut controls = column![
+            section_label("CONTROL"),
+            nav(
+                Icon::Keyboard,
+                if live { "Keyboard" } else { "Remote desktop" },
+                capture(
+                    self.model.keyboard_capture_active,
+                    if live {
+                        self.model.keyboard_capture
                     } else {
-                        "Enable keyboard capture"
+                        remote_control_enabled
                     }
-                } else if remote_control_enabled {
-                    "Remote control  ·  enabled"
-                } else {
-                    "Remote control"
-                },
+                ),
                 keyboard_control_action,
-                if live {
-                    self.model.keyboard_capture
-                } else {
-                    remote_control_enabled
-                },
+                self.model.keyboard_capture
             ),
-            action_button(
-                if self.model.mouse_capture_active {
-                    "Pointer capture  ·  active"
-                } else if self.model.mouse_capture {
-                    "Pointer capture  ·  armed"
-                } else {
-                    "Enable pointer capture"
-                },
+            nav(
+                Icon::Mouse,
+                "Pointer",
+                capture(self.model.mouse_capture_active, self.model.mouse_capture),
                 (!live || can_capture || self.model.mouse_capture).then_some(Message::Action(
                     UserAction::SetMouseCapture(!self.model.mouse_capture)
                 )),
-                self.model.mouse_capture,
+                self.model.mouse_capture
             ),
-            row![
-                status_pill(
-                    if live {
-                        if self.model.keyboard_capture_active {
-                            "KEYS ON"
-                        } else if self.model.keyboard_capture {
-                            "KEYS ARMED"
-                        } else {
-                            "KEYS OFF"
-                        }
-                    } else if self.model.keyboard_capture {
-                        "KEYS ON"
-                    } else {
-                        "KEYS OFF"
-                    },
-                    if self.model.keyboard_capture_active || (!live && self.model.keyboard_capture)
-                    {
-                        tokens::ONLINE
-                    } else {
-                        tokens::MUTED
-                    },
-                ),
-                status_pill(
-                    if live {
-                        if self.model.mouse_capture_active {
-                            "POINTER ON"
-                        } else if self.model.mouse_capture {
-                            "POINTER ARMED"
-                        } else {
-                            "POINTER OFF"
-                        }
-                    } else if self.model.mouse_capture {
-                        "POINTER ON"
-                    } else {
-                        "POINTER OFF"
-                    },
-                    if self.model.mouse_capture_active || (!live && self.model.mouse_capture) {
-                        tokens::ONLINE
-                    } else {
-                        tokens::MUTED
-                    },
-                ),
-            ]
-            .spacing(tokens::SPACE_1),
-            action_button(
-                if !self.core.clipboard_available() {
-                    "Clipboard adapter unavailable"
-                } else if self.model.core.clipboard_sync_enabled {
-                    "Disable text clipboard sync"
+            nav(
+                Icon::Clipboard,
+                "Text clipboard",
+                if enabled {
+                    "On"
+                } else if !self.core.clipboard_available() {
+                    "Unavailable"
                 } else {
-                    "Enable text clipboard sync"
+                    "Off"
                 },
                 (self.core.clipboard_available() && self.model.core.clipboard_session_active)
                     .then_some(Message::Action(UserAction::ToggleClipboardSync)),
-                self.core.clipboard_available() && self.model.core.clipboard_sync_enabled,
-            ),
-            muted_text(&format!("Clipboard  ·  {clipboard_status}")),
-            muted_text(&format!("Last sync  ·  {clipboard_last_sync}")),
+                enabled
+            )
         ]
-        .spacing(tokens::SPACE_2);
-        let controls = column![
-            section_label("CONTROL"),
-            container(control_items)
-                .padding(tokens::SPACE_2)
-                .style(panel_style(tokens::CARD)),
-            section_label("SYSTEM"),
-            column![
-                action_button(
-                    if self.model.telemetry_sidebar_collapsed {
-                        "Show live performance"
-                    } else {
-                        "Hide live performance"
-                    },
-                    Some(Message::Action(UserAction::ToggleTelemetrySidebar)),
-                    !self.model.telemetry_sidebar_collapsed,
-                ),
-                action_button(
-                    "Settings",
-                    Some(Message::Action(UserAction::Settings)),
-                    matches!(self.model.page, Page::Settings | Page::About),
-                ),
-            ]
-            .spacing(tokens::SPACE_1),
-        ]
-        .spacing(tokens::SPACE_2);
+        .spacing(tokens::SPACE_1);
+        if enabled {
+            controls = controls.push(muted_text(&self.model.clipboard_last_sync_label()));
+        }
+        controls = controls
+            .push(iced::widget::Space::new().height(tokens::SPACE_2))
+            .push(section_label("SYSTEM"))
+            .push(nav(
+                Icon::Chart,
+                "Performance",
+                "",
+                Some(Message::Tab(trends::Tab::Stream)),
+                self.model.page == Page::Session
+                    && !self.model.telemetry_sidebar_collapsed
+                    && self.tab == trends::Tab::Stream,
+            ))
+            .push(nav(
+                Icon::Network,
+                "Connection",
+                "",
+                Some(Message::Tab(trends::Tab::Network)),
+                self.model.page == Page::Session
+                    && !self.model.telemetry_sidebar_collapsed
+                    && self.tab == trends::Tab::Network,
+            ))
+            .push(nav(
+                Icon::Settings,
+                "Settings",
+                "",
+                Some(Message::Action(UserAction::Settings)),
+                matches!(self.model.page, Page::Settings | Page::About),
+            ));
         container(
             column![
                 header,
                 scrollable(column![displays, controls].spacing(tokens::SPACE_4))
+                    .direction(scrollable::Direction::Vertical(thin_bar()))
                     .height(Fill)
                     .style(scroll_style),
                 local_panel(&self.model, self.core.is_live(), self.live_input_ready()),
@@ -2207,24 +2270,36 @@ impl App {
                 .selected_display
                 .and_then(|id| device.displays.iter().find(|display| display.id == id))
         });
+        let narrow = !self.fullscreen
+            && region_widths(
+                self.window_width,
+                self.model.device_sidebar_collapsed,
+                self.model.telemetry_sidebar_collapsed,
+            )
+            .workspace
+                < tokens::TOOLBAR_BREAKPOINT;
         let title = match (device, display) {
+            (_, Some(display)) if narrow => display.name.clone(),
             (Some(device), Some(display)) => format!("{}  /  {}", device.name, display.name),
             (Some(device), None) => format!("{}  /  Choose a display", device.name),
             _ => "Choose a remote device".to_owned(),
         };
         let session = self.model.core.telemetry.session;
         let subtitle = match (display, self.model.stream_dimensions) {
+            (Some(_), Some((_, height))) if narrow => {
+                format!("{height}p · {:.0} fps · H.264", session.fps)
+            }
             (Some(display), Some((width, height))) => {
                 let rtt = session.last_rtt_us.map_or_else(
                     || "RTT unavailable".to_owned(),
                     |us| format!("{} ms RTT", us / 1_000),
                 );
                 format!(
-                    "{}×{} stream  ·  {:.0} Hz source  ·  {:?}  ·  {:.0} FPS  ·  {rtt}",
+                    "{}×{}  ·  {:.0} Hz source  ·  {}  ·  {:.0} fps  ·  {rtt}",
                     width,
                     height,
                     display.refresh_mhz as f32 / 1_000.0,
-                    session.codec,
+                    friendly(&format!("{:?}", session.codec)),
                     session.fps,
                 )
             }
@@ -2243,23 +2318,38 @@ impl App {
             self.model.stream_dimensions.is_some(),
             session.connection_state,
         );
-        let header = container(
-            column![
-                row![
-                    section_label("REMOTE SESSION"),
-                    status_pill(status, status_color),
-                ]
-                .spacing(tokens::SPACE_2)
-                .align_y(iced::Alignment::Center),
-                text(title).size(tokens::TITLE_SIZE),
-                muted_text(&subtitle),
-            ]
-            .spacing(tokens::SPACE_1),
-        )
-        .width(Fill)
-        .padding(tokens::SPACE_3)
-        .style(panel_style(tokens::SURFACE));
-        let video: Element<'_, Message> = if self.fake_idle {
+        let header = row![
+            icon_button(
+                Icon::Monitor,
+                "Choose display",
+                device.map(|_| Message::ToggleMonitors),
+                self.monitors_open
+            ),
+            column![strong(title, tokens::SUBHEAD), muted_text(&subtitle)]
+                .width(Fill)
+                .spacing(tokens::SPACE_1),
+            status_pill(
+                if !self.core.is_live() && status == "LIVE" {
+                    "DEMO"
+                } else {
+                    status
+                },
+                status_color
+            ),
+            icon_button(
+                Icon::Full,
+                "Toggle fullscreen",
+                Some(Message::ToggleFullscreen),
+                self.fullscreen
+            )
+        ]
+        .spacing(tokens::SPACE_2)
+        .align_y(iced::Alignment::Center);
+        let disconnected =
+            session.connection_state == racc_telemetry::ConnectionState::Disconnected;
+        let video: Element<'_, Message> = if disconnected {
+            iced::widget::Space::new().width(Fill).height(Fill).into()
+        } else if self.fake_idle {
             container(
                 column![
                     text("Stream paused for measurement").size(tokens::HEADER_SIZE),
@@ -2289,7 +2379,7 @@ impl App {
         .width(Fill)
         .height(Fill);
         let empty_session = if !self.fake_idle
-            && (self.frame_source.latest_frame().is_none() || display.is_none())
+            && (disconnected || self.frame_source.latest_frame().is_none() || display.is_none())
             && matches!(&self.model.overlay, SessionOverlay::None)
         {
             empty_session_widget(device, display, session.connection_state)
@@ -2311,73 +2401,60 @@ impl App {
             .padding(tokens::SPACE_2)
             .style(panel_style(tokens::VIDEO_FRAME));
 
-        let controls = container(
-            column![
-                scrollable(quality_controls(
-                    self.model.core.selected_device.clone(),
-                    self.model.session_quality,
-                    false,
-                ))
-                .width(Fill)
-                .height(iced::Length::Shrink)
-                .direction(scrollable::Direction::Horizontal(
-                    scrollable::Scrollbar::default(),
-                ))
-                .style(scroll_style),
-                row![
-                    action_button(
-                        if self.model.keyboard_capture_active {
-                            "⌨ Keys on"
-                        } else if self.model.keyboard_capture {
-                            "⌨ Keys armed"
-                        } else {
-                            "⌨ Keys"
-                        },
-                        (!self.core.is_live()
-                            || self.live_input_ready()
-                            || self.model.keyboard_capture)
-                            .then_some(Message::Action(UserAction::SetKeyboardCapture(
-                                !self.model.keyboard_capture,
-                            ))),
-                        self.model.keyboard_capture,
-                    ),
-                    action_button(
-                        if self.model.mouse_capture_active {
-                            "⌖ Pointer on"
-                        } else if self.model.mouse_capture {
-                            "⌖ Pointer armed"
-                        } else {
-                            "⌖ Pointer"
-                        },
-                        (!self.core.is_live()
-                            || self.live_input_ready()
-                            || self.model.mouse_capture)
-                            .then_some(Message::Action(UserAction::SetMouseCapture(
-                                !self.model.mouse_capture,
-                            ))),
-                        self.model.mouse_capture,
-                    ),
-                    iced::widget::Space::new().width(Fill),
-                    action_button("⛶", Some(Message::ToggleFullscreen), self.fullscreen,),
-                    danger_button("Disconnect", Some(Message::Action(UserAction::Disconnect)),),
-                ]
-                .spacing(tokens::SPACE_2)
-                .align_y(iced::Alignment::Center),
-            ]
-            .spacing(tokens::SPACE_2),
-        )
-        .width(Fill)
-        .padding(tokens::SPACE_2)
-        .style(panel_style(tokens::SURFACE));
+        let can_capture = !self.core.is_live() || self.live_input_ready();
+        let controls = row![
+            icon_button(
+                Icon::Keyboard,
+                "Capture keyboard",
+                (can_capture || self.model.keyboard_capture).then_some(Message::Action(
+                    UserAction::SetKeyboardCapture(!self.model.keyboard_capture)
+                )),
+                self.model.keyboard_capture
+            ),
+            icon_button(
+                Icon::Mouse,
+                "Capture pointer",
+                (can_capture || self.model.mouse_capture).then_some(Message::Action(
+                    UserAction::SetMouseCapture(!self.model.mouse_capture)
+                )),
+                self.model.mouse_capture
+            ),
+            iced::widget::Space::new().width(Fill),
+            danger_button(
+                "Disconnect",
+                (!disconnected && device.is_some())
+                    .then_some(Message::Action(UserAction::Disconnect))
+            ),
+        ]
+        .align_y(iced::Alignment::Center)
+        .spacing(tokens::SPACE_2);
+        let quality = quality_controls(
+            self.model
+                .core
+                .selected_device
+                .clone()
+                .filter(|_| !disconnected),
+            self.model.session_quality,
+        );
+        let mut body = column![header].spacing(tokens::SPACE_3);
+        if self.monitors_open {
+            body = body.push(self.monitor_selector());
+        }
 
-        container(
-            column![header, self.monitor_selector(), video_frame, controls,]
-                .spacing(tokens::SPACE_3)
-                .height(Fill),
-        )
-        .height(Fill)
-        .padding(tokens::SPACE_3)
-        .style(panel_style(tokens::MAIN))
+        body = body.push(video_frame);
+        if !narrow {
+            body = body.push(
+                row![quality, controls]
+                    .spacing(tokens::SPACE_3)
+                    .align_y(iced::Alignment::Center),
+            );
+        } else {
+            body = body.push(quality).push(controls);
+        }
+        container(body.height(Fill))
+            .height(Fill)
+            .padding(tokens::SPACE_4)
+            .style(panel_style(tokens::MAIN))
     }
     fn monitor_selector(&self) -> Element<'static, Message> {
         let Some(device) = self.selected_device() else {
@@ -2434,230 +2511,204 @@ impl App {
         .into()
     }
     fn home_page(&self) -> iced::widget::Container<'static, Message> {
-        let online_count = self
-            .model
-            .core
+        use view_model::DiscoveryState;
+        let core = &self.model.core;
+        let online = core.devices.iter().filter(|peer| peer.online).count();
+        let ready = core
             .devices
             .iter()
-            .filter(|device| device.online)
+            .filter(|peer| peer.online && peer.host_capable)
             .count();
-        let host_count = self
-            .model
-            .core
-            .devices
-            .iter()
-            .filter(|device| device.online && device.host_capable)
-            .count();
-        let local_name = if self.model.core.local_device_name.trim().is_empty() {
-            "This computer".to_owned()
-        } else {
-            self.model.core.local_device_name.clone()
-        };
-        let (refresh_label, refresh_color) = match &self.model.discovery_state {
-            view_model::DiscoveryState::Idle => ("Not refreshed yet", tokens::MUTED),
-            view_model::DiscoveryState::Refreshing => ("Refreshing tailnet…", tokens::ACCENT),
-            view_model::DiscoveryState::Updated { .. } => ("Device list updated", tokens::ONLINE),
-            view_model::DiscoveryState::Failed(_) => ("Refresh failed", tokens::OFFLINE),
-        };
-        let refresh_detail = match &self.model.discovery_state {
-            view_model::DiscoveryState::Idle => {
-                "Use Discover to check the current Tailscale peer list".to_owned()
-            }
-            view_model::DiscoveryState::Refreshing => {
-                "Checking Tailscale peers and host availability".to_owned()
-            }
-            view_model::DiscoveryState::Updated { peer_count: 0 } => {
-                "Tailscale returned no peers; check the tailnet or refresh again".to_owned()
-            }
-            view_model::DiscoveryState::Updated { peer_count } => {
-                format!("Tailscale returned {peer_count} peer records; status refreshes in the background")
-            }
-            view_model::DiscoveryState::Failed(_) => {
-                "Check the app message and Tailscale connection".to_owned()
-            }
-        };
-        let refreshing = matches!(
-            &self.model.discovery_state,
-            view_model::DiscoveryState::Refreshing
-        );
-        let header = container(
-            row![
-                column![
-                    section_label("TAILNET OVERVIEW"),
-                    text("Remote computers").size(tokens::TITLE_SIZE),
-                    muted_text("Select an available host to open its live displays"),
-                ]
-                .spacing(tokens::SPACE_1),
-                iced::widget::Space::new().width(Fill),
-                status_pill(
-                    &format!("{online_count} ONLINE · {host_count} HOSTS READY"),
-                    if host_count > 0 {
-                        tokens::ONLINE
-                    } else if online_count > 0 {
-                        tokens::ACCENT
-                    } else {
-                        tokens::OFFLINE
-                    },
-                ),
-                action_button(
-                    if refreshing {
-                        "Refreshing…"
-                    } else {
-                        "↻ Discover"
-                    },
-                    (!refreshing).then_some(Message::Action(UserAction::DiscoverDevices)),
-                    false,
-                ),
+        let refreshing = matches!(self.model.discovery_state, DiscoveryState::Refreshing);
+        let header = row![
+            column![
+                strong("Computers", tokens::TITLE_SIZE),
+                muted_text(&format!("{online} online  ·  {ready} available to connect")),
             ]
-            .spacing(tokens::SPACE_2)
-            .align_y(iced::Alignment::Center),
-        )
-        .padding(tokens::SPACE_3)
-        .style(panel_style(tokens::SURFACE));
-        let local_device = container(
-            row![
-                column![
-                    section_label("THIS COMPUTER"),
-                    text(local_name).size(tokens::HEADER_SIZE),
-                    muted_text(&local_host_status_text(&self.model)),
-                ]
-                .spacing(tokens::SPACE_1),
-                iced::widget::Space::new().width(Fill),
-                status_pill("LOCAL DEVICE", tokens::ACCENT),
-            ]
-            .align_y(iced::Alignment::Center),
-        )
-        .width(Fill)
-        .padding(tokens::SPACE_3)
-        .style(panel_style(tokens::CARD));
-        let refresh_status = container(
-            row![
-                status_pill(refresh_label, refresh_color),
-                muted_text(&refresh_detail),
-                iced::widget::Space::new().width(Fill),
-                muted_text(&format!("{online_count} online · {host_count} host-ready")),
-            ]
-            .spacing(tokens::SPACE_2)
-            .align_y(iced::Alignment::Center),
-        )
-        .width(Fill)
-        .padding(tokens::SPACE_2)
-        .style(panel_style(tokens::SURFACE));
-        let mut devices = column![].spacing(tokens::SPACE_2);
-        if self.model.core.devices.is_empty() {
-            devices = devices.push(
-                container(
-                    column![
-                        text("No tailnet peers found yet").size(tokens::HEADER_SIZE),
-                        muted_text(if matches!(
-                            &self.model.discovery_state,
-                            view_model::DiscoveryState::Updated { peer_count: 0 }
-                        ) {
-                            "Tailscale returned no peers. Check the tailnet connection, then refresh."
-                        } else {
-                            "Discovered computers will appear here, including offline peers and devices without a host agent."
-                        }),
-                    ]
-                    .spacing(tokens::SPACE_2),
-                )
-                .padding(tokens::SPACE_4)
-                .style(panel_style(tokens::CARD)),
-            );
-        }
-        for device in &self.model.core.devices {
-            let can_connect = device.online && device.host_capable;
-            let selected = self.model.core.selected_device.as_ref() == Some(&device.id);
-            let display_count = device.displays.len();
-            let status = if can_connect {
-                "HOST READY"
-            } else if device.online {
-                "AGENT NOT FOUND"
-            } else {
-                "OFFLINE"
-            };
-            let details = format!("{:?}  ·  {display_count} display(s)", device.os);
-            let initials = device
-                .name
-                .chars()
-                .take(2)
-                .collect::<String>()
-                .to_uppercase();
-            let avatar = container(
-                column![
-                    text(initials).size(tokens::HEADER_SIZE),
-                    text("●").size(tokens::META_SIZE).color(if can_connect {
-                        tokens::ONLINE
-                    } else {
-                        tokens::OFFLINE
-                    }),
-                ]
-                .spacing(tokens::SPACE_1)
-                .align_x(iced::Alignment::Center),
-            )
-            .width(tokens::HOME_DEVICE_AVATAR_SIZE)
-            .height(tokens::HOME_DEVICE_AVATAR_SIZE)
-            .center_x(Fill)
-            .center_y(Fill)
-            .style(panel_style(if can_connect {
-                tokens::ACCENT_WASH
-            } else {
-                tokens::SURFACE
-            }));
-            let summary = column![
+            .spacing(tokens::SPACE_1)
+            .width(Fill),
+            action_button_widget(
                 row![
-                    text(device.name.clone()).size(tokens::HEADER_SIZE),
-                    status_pill(
-                        status,
-                        if can_connect {
-                            tokens::ONLINE
-                        } else if device.online {
-                            tokens::ACCENT
+                    icon(Icon::Network, tokens::ACCENT),
+                    strong(
+                        if refreshing {
+                            "Scanning…"
                         } else {
-                            tokens::OFFLINE
+                            "Discover"
                         },
+                        tokens::BODY_SIZE
                     ),
                 ]
                 .spacing(tokens::SPACE_2)
                 .align_y(iced::Alignment::Center),
+                (!refreshing).then_some(Message::Action(UserAction::DiscoverDevices)),
+                true,
+                "directory:discover".into(),
+            ),
+        ]
+        .align_y(iced::Alignment::Center)
+        .spacing(tokens::SPACE_2);
+        let (message, color) = match &self.model.discovery_state {
+            DiscoveryState::Idle => (
+                "Discover computers on your Tailscale network.",
+                tokens::MUTED,
+            ),
+            DiscoveryState::Refreshing => (
+                "Checking which computers can host a session…",
+                tokens::ACCENT,
+            ),
+            DiscoveryState::Updated { peer_count: 0 } => (
+                "No peers found. Check your Tailscale connection and try again.",
+                tokens::AMBER,
+            ),
+            DiscoveryState::Updated { .. } => ("Device list updated", tokens::ONLINE),
+            DiscoveryState::Failed(error) => (error.as_str(), tokens::OFFLINE),
+        };
+        let mut directory = column![row![
+            dot(color),
+            text(message.to_owned())
+                .size(tokens::META_SIZE)
+                .color(color)
+                .width(Fill)
+        ]
+        .spacing(tokens::SPACE_1)
+        .align_y(iced::Alignment::Center),]
+        .spacing(tokens::SPACE_2)
+        .width(Fill);
+        if core.devices.is_empty() {
+            directory = directory.push(
+                container(column![
+                    icon(Icon::Monitor, tokens::ACCENT),
+                    strong(if refreshing { "Looking for computers" } else { "No computers yet" }, tokens::SUBHEAD),
+                    muted_text("Sign in to the same tailnet on both computers and start the host agent on the remote computer."),
+                ].spacing(tokens::SPACE_2))
+                    .width(Fill).padding(tokens::SPACE_4).style(panel_style(tokens::SURFACE)),
+            );
+        }
+        for device in &core.devices {
+            let available = device.online && device.host_capable;
+            let active = core.selected_device.as_ref() == Some(&device.id)
+                && core.telemetry.session.connection_state
+                    == racc_telemetry::ConnectionState::Connected;
+            let (status, color) = if active {
+                ("Connected", tokens::ONLINE)
+            } else if available {
+                ("Ready", tokens::ONLINE)
+            } else if device.online {
+                ("Online · host unavailable", tokens::AMBER)
+            } else {
+                ("Offline", tokens::MUTED)
+            };
+            let platform = match device.os {
+                racc_proto::OsType::Windows => "Windows",
+                racc_proto::OsType::MacOs => "macOS",
+                racc_proto::OsType::Linux => "Linux",
+                racc_proto::OsType::Unknown => "Unknown OS",
+            };
+            let details = match device.displays.len() {
+                0 => platform.to_owned(),
+                1 => format!("{platform}  ·  1 display"),
+                count => format!("{platform}  ·  {count} displays"),
+            };
+            let avatar = container(strong(monogram(&device.name), tokens::SUBHEAD).color(
+                if available || active {
+                    tokens::ACCENT
+                } else {
+                    tokens::MUTED
+                },
+            ))
+            .center_x(tokens::HOME_DEVICE_AVATAR_SIZE)
+            .center_y(tokens::HOME_DEVICE_AVATAR_SIZE)
+            .style(panel_style(if available || active {
+                tokens::ACCENT_WASH
+            } else {
+                tokens::CARD
+            }));
+            let summary = column![
+                strong(device.name.clone(), tokens::BODY_SIZE),
                 muted_text(&details),
+                row![
+                    dot(color),
+                    text(status).size(tokens::META_SIZE).color(color)
+                ]
+                .align_y(iced::Alignment::Center)
+                .spacing(tokens::SPACE_1),
             ]
-            .spacing(tokens::SPACE_1);
-            let card = row![
-                avatar,
-                summary,
-                iced::widget::Space::new().width(Fill),
-                action_button(
-                    if can_connect {
-                        "Open session"
-                    } else {
-                        "Unavailable"
-                    },
-                    can_connect.then(|| Message::Action(UserAction::Connect(device.id.clone()))),
-                    selected,
-                ),
-            ]
-            .spacing(tokens::SPACE_3)
-            .align_y(iced::Alignment::Center);
-            devices = devices.push(container(card).width(Fill).padding(tokens::SPACE_3).style(
-                panel_style(if selected {
+            .spacing(tokens::SPACE_1)
+            .width(Fill);
+            let mut card = row![avatar, summary]
+                .spacing(tokens::SPACE_3)
+                .align_y(iced::Alignment::Center);
+            if active || available {
+                let action = if active {
+                    UserAction::Session
+                } else {
+                    UserAction::Connect(device.id.clone())
+                };
+                card = card.push(action_button_widget(
+                    row![
+                        strong(if active { "Resume" } else { "Connect" }, tokens::BODY_SIZE),
+                        icon(Icon::Next, tokens::ACCENT)
+                    ]
+                    .spacing(tokens::SPACE_1)
+                    .align_y(iced::Alignment::Center),
+                    Some(Message::Action(action)),
+                    true,
+                    format!("directory:{}", device.id.as_str()),
+                ));
+            }
+            directory = directory.push(container(card).width(Fill).padding(tokens::SPACE_3).style(
+                panel_style(if active {
                     tokens::SELECTED
                 } else {
-                    tokens::CARD
+                    tokens::SURFACE
                 }),
             ));
         }
+        let local_name = if core.local_device_name.trim().is_empty() {
+            "Local computer"
+        } else {
+            &core.local_device_name
+        };
+        directory = directory
+            .push(iced::widget::Space::new().height(tokens::SPACE_2))
+            .push(section_label("THIS COMPUTER"))
+            .push(
+                container(
+                    row![
+                        icon(Icon::Monitor, tokens::MUTED),
+                        column![
+                            strong(local_name, tokens::BODY_SIZE),
+                            muted_text(&local_host_status_text(&self.model)),
+                        ]
+                        .spacing(tokens::SPACE_1)
+                        .width(Fill),
+                        action_button_widget(
+                            icon(Icon::Settings, tokens::MUTED),
+                            Some(Message::Action(UserAction::Settings)),
+                            false,
+                            "directory:settings".into()
+                        ),
+                    ]
+                    .spacing(tokens::SPACE_3)
+                    .align_y(iced::Alignment::Center),
+                )
+                .width(Fill)
+                .padding(tokens::SPACE_3)
+                .style(panel_style(tokens::SURFACE)),
+            );
         container(
             column![
                 header,
-                local_device,
-                refresh_status,
-                scrollable(devices).height(Fill).style(scroll_style),
+                scrollable(directory.padding(iced::Padding::ZERO.right(tokens::SPACE_3)))
+                    .height(Fill)
+                    .style(scroll_style),
             ]
-            .spacing(tokens::SPACE_3)
+            .spacing(tokens::SPACE_4)
             .height(Fill),
         )
         .height(Fill)
-        .padding(tokens::SPACE_3)
+        .padding(tokens::SPACE_4)
         .style(panel_style(tokens::MAIN))
     }
     #[cfg(target_os = "macos")]
@@ -2724,24 +2775,41 @@ impl App {
         } else {
             self.settings.hosting_enabled
         };
-        #[cfg(target_os = "macos")]
-        let permission_controls = self.mac_permission_controls();
-        #[cfg(not(target_os = "macos"))]
-        let permission_controls = column![];
-
-        let mut allowlist = column![section_label("ALLOWLIST")].spacing(tokens::SPACE_2);
+        let group =
+            |glyph, title: &'static str, content: iced::widget::Column<'static, Message>| {
+                container(
+                    column![
+                        row![icon(glyph, tokens::ACCENT), strong(title, tokens::SUBHEAD)]
+                            .spacing(tokens::SPACE_2)
+                            .align_y(iced::Alignment::Center),
+                        content.spacing(tokens::SPACE_2)
+                    ]
+                    .spacing(tokens::SPACE_3),
+                )
+                .width(Fill)
+                .padding(tokens::SPACE_3)
+                .style(panel_style(tokens::SURFACE))
+            };
+        let identity = |name: &str, id: &str, login: &str| {
+            let detail = if login.is_empty() {
+                id.to_owned()
+            } else {
+                format!("{id} · {login}")
+            };
+            column![strong(name, tokens::BODY_SIZE), muted_text(&detail)]
+                .spacing(tokens::SPACE_1)
+                .width(Fill)
+        };
+        let mut allowlist = column![section_label(if host_controls {
+            "APPROVED DEVICES"
+        } else {
+            "DEMO DEVICES"
+        })];
         if host_controls {
             for peer in &self.model.local_host_allowlist {
-                let detail = if peer.login_name.is_empty() {
-                    peer.node_id.clone()
-                } else {
-                    format!("{} · {}", peer.node_id, peer.login_name)
-                };
                 allowlist = allowlist.push(
                     row![
-                        column![text(peer.display_name.clone()), muted_text(&detail),]
-                            .spacing(tokens::SPACE_1),
-                        iced::widget::Space::new().width(Fill),
+                        identity(&peer.display_name, &peer.node_id, &peer.login_name),
                         action_button(
                             "Remove",
                             self.model.local_host_connected.then(|| {
@@ -2752,62 +2820,65 @@ impl App {
                             false,
                         ),
                     ]
-                    .align_y(iced::Alignment::Center),
-                );
-            }
-            if self.model.local_host_allowlist.is_empty() {
-                allowlist = allowlist.push(muted_text(
-                    "No approved peers. Approve a pending peer to allow it to connect.",
-                ));
-            }
-            allowlist = allowlist.push(section_label("PENDING APPROVALS"));
-            for peer in &self.model.local_host_pending {
-                let detail = if peer.login_name.is_empty() {
-                    peer.node_id.clone()
-                } else {
-                    format!("{} · {}", peer.node_id, peer.login_name)
-                };
-                allowlist = allowlist.push(
-                    row![
-                        column![text(peer.display_name.clone()), muted_text(&detail),]
-                            .spacing(tokens::SPACE_1),
-                        iced::widget::Space::new().width(Fill),
-                        action_button(
-                            "Approve",
-                            self.model.local_host_connected.then(|| {
-                                Message::LocalHostAction(LocalHostCommand::Approve(
-                                    peer.node_id.clone(),
-                                ))
-                            }),
-                            false,
-                        ),
-                        action_button(
-                            "Reject",
-                            self.model.local_host_connected.then(|| {
-                                Message::LocalHostAction(LocalHostCommand::Reject(
-                                    peer.node_id.clone(),
-                                ))
-                            }),
-                            false,
-                        ),
-                    ]
                     .spacing(tokens::SPACE_2)
                     .align_y(iced::Alignment::Center),
                 );
             }
+            if self.model.local_host_allowlist.is_empty() {
+                allowlist = allowlist.push(muted_text(if self.model.local_host_connected {
+                    "Approve a request below to allow a device to connect."
+                } else {
+                    "Start the local host agent to review approved devices."
+                }));
+            }
+            allowlist = allowlist.push(section_label("PENDING REQUESTS"));
+            for peer in &self.model.local_host_pending {
+                allowlist = allowlist
+                    .push(identity(
+                        &peer.display_name,
+                        &peer.node_id,
+                        &peer.login_name,
+                    ))
+                    .push(
+                        row![
+                            action_button(
+                                "Approve",
+                                self.model.local_host_connected.then(|| {
+                                    Message::LocalHostAction(LocalHostCommand::Approve(
+                                        peer.node_id.clone(),
+                                    ))
+                                }),
+                                false,
+                            ),
+                            action_button(
+                                "Reject",
+                                self.model.local_host_connected.then(|| {
+                                    Message::LocalHostAction(LocalHostCommand::Reject(
+                                        peer.node_id.clone(),
+                                    ))
+                                }),
+                                false,
+                            ),
+                        ]
+                        .spacing(tokens::SPACE_2),
+                    );
+            }
             if self.model.local_host_pending.is_empty() {
-                allowlist = allowlist.push(muted_text("No peers are waiting for approval."));
+                allowlist = allowlist.push(muted_text(if self.model.local_host_connected {
+                    "No requests waiting for approval."
+                } else {
+                    "Requests unavailable while the host agent is offline."
+                }));
             }
         } else {
             for device in &self.model.core.devices {
                 let state = if device.host_capable {
-                    "approved"
+                    "Approved"
                 } else {
-                    "not approved"
+                    "Not approved"
                 };
                 let entry = row![
-                    muted_text(&format!("{}  ·  {:?}  ·  {state}", device.name, device.os)),
-                    iced::widget::Space::new().width(Fill),
+                    identity(&device.name, &friendly(&format!("{:?}", device.os)), state),
                     action_button(
                         "Remove",
                         device
@@ -2816,6 +2887,7 @@ impl App {
                         false,
                     ),
                 ]
+                .spacing(tokens::SPACE_2)
                 .align_y(iced::Alignment::Center);
                 allowlist = allowlist.push(entry);
             }
@@ -2824,32 +2896,29 @@ impl App {
                 device_name,
             } = &self.model.overlay
             {
-                allowlist = allowlist.push(
-                    row![
-                        text(format!("Pending: {device_name}")),
-                        action_button(
-                            "Approve",
-                            Some(Message::Action(UserAction::ApprovePeer(device_id.clone()))),
-                            false
-                        ),
-                        action_button(
-                            "Reject",
-                            Some(Message::Action(UserAction::RejectPeer(device_id.clone()))),
-                            false
-                        )
-                    ]
-                    .spacing(tokens::SPACE_2),
-                );
+                allowlist = allowlist
+                    .push(section_label("PENDING REQUEST"))
+                    .push(strong(device_name, tokens::BODY_SIZE))
+                    .push(
+                        row![
+                            action_button(
+                                "Approve",
+                                Some(Message::Action(UserAction::ApprovePeer(device_id.clone()))),
+                                false
+                            ),
+                            action_button(
+                                "Reject",
+                                Some(Message::Action(UserAction::RejectPeer(device_id.clone()))),
+                                false
+                            )
+                        ]
+                        .spacing(tokens::SPACE_2),
+                    );
             }
         }
 
         let preferences = column![
-            section_label("PREFERENCES"),
-            muted_text(if host_controls {
-                "Host state and peer permissions come from the local agent. Saved UI settings do not claim hosting is running."
-            } else {
-                "Host controls are simulated in fake mode; a host-agent is not connected."
-            }),
+            strong("Release keyboard and pointer", tokens::BODY_SIZE),
             pick_list(
                 settings::CAPTURE_RELEASE_HOTKEY_OPTIONS
                     .into_iter()
@@ -2858,21 +2927,38 @@ impl App {
                 Some(self.settings.capture_release_hotkey.clone()),
                 Message::SetCaptureReleaseHotkey,
             )
-            .placeholder("Choose a local release chord"),
-            muted_text("The built-in Ctrl+Alt+Shift+Escape emergency chord always remains available; release chords are consumed locally."),
+            .placeholder("Choose a shortcut")
+            .text_size(tokens::BODY_SIZE)
+            .padding(tokens::SPACE_2)
+            .style(|_, status| pick_list::Style {
+                text_color:tokens::TEXT,
+                placeholder_color:tokens::MUTED,
+                handle_color:tokens::ACCENT,
+                background:Background::Color(tokens::MAIN),
+                border:Border {
+                    color: if matches!(status,pick_list::Status::Active) {tokens::BORDER} else {tokens::ACCENT},
+                    width:tokens::BORDER_WIDTH,
+                    radius:tokens::RADIUS_SMALL.into()
+                }
+            }),
+            muted_text("Ctrl+Alt+Shift+Escape always releases capture. Both shortcuts stay on this computer."),
+            iced::widget::rule::horizontal(tokens::BORDER_WIDTH),
             checkbox(self.settings.clipboard_enabled)
-                .label("Enable text clipboard sync automatically after a host handshake")
+                .label("Sync text clipboard on connection")
+                .text_size(tokens::BODY_SIZE)
+                .size(tokens::SUBHEAD)
                 .on_toggle(Message::SetClipboardPreference),
-        ]
-        .spacing(tokens::SPACE_2);
+            muted_text("Share clipboard text in both directions after connecting to the selected host."),
+        ];
         #[cfg(target_os = "macos")]
         let preferences = preferences.push(
             checkbox(self.settings.swap_ctrl_command)
-                .label("Swap Control and Command for remote keyboard input")
+                .label("Swap Control and Command for remote input")
+                .size(tokens::SUBHEAD)
+                .text_size(tokens::BODY_SIZE)
                 .on_toggle(Message::SetSwapCtrlCommand),
         );
 
-        let host_status_text = local_host_status_text(&self.model);
         let hosting_action = if host_controls {
             self.model
                 .local_host_connected
@@ -2882,59 +2968,106 @@ impl App {
         } else {
             Some(Message::Action(UserAction::SetHosting(!hosting)))
         };
-        let hosting_label = if !host_controls {
-            if hosting {
-                "Simulated hosting is on · Turn off"
-            } else {
-                "Simulated hosting is off · Turn on"
-            }
-        } else if !self.model.local_host_connected {
-            "Host agent unavailable"
+        let hosting_label = if host_controls && !self.model.local_host_connected {
+            "Agent offline"
         } else if hosting {
-            "Hosting is enabled · Turn off"
+            "Turn off"
         } else {
-            "Hosting is disabled · Turn on"
+            "Turn on"
         };
-        container(
-            scrollable(
+        let status_color = if self
+            .model
+            .local_host_status
+            .as_ref()
+            .is_some_and(|status| status.helper_state == racc_core::ipc::HelperState::Running)
+        {
+            tokens::ONLINE
+        } else {
+            tokens::MUTED
+        };
+        let host = column![
+            row![
+                dot(status_color),
                 column![
-                    text("Settings").size(tokens::HEADER_SIZE),
-                    section_label("HOSTING"),
-                    status_pill(
-                        &host_status_text,
-                        if self.model.local_host_status.as_ref().is_some_and(|status| {
-                            status.helper_state == racc_core::ipc::HelperState::Running
-                        }) {
-                            tokens::ONLINE
-                        } else {
-                            tokens::MUTED
-                        },
-                    ),
-                    action_button(hosting_label, hosting_action, hosting),
-                    quality_controls(None, self.model.default_quality, true),
-                    allowlist,
-                    permission_controls,
-                    preferences,
-                    action_button(
-                        if self.model.autostart_enabled {
-                            "Disable start at sign-in"
-                        } else {
-                            "Start at sign-in"
-                        },
-                        Some(Message::Action(UserAction::SetAutostart(
-                            !self.model.autostart_enabled,
-                        ))),
-                        self.model.autostart_enabled,
-                    ),
-                    muted_text("Adds or removes this app's current-user startup entry."),
-                    action_button(
-                        "About and third-party notices",
-                        Some(Message::Action(UserAction::About)),
-                        false,
-                    ),
+                    strong(&self.model.core.local_device_name, tokens::BODY_SIZE),
+                    muted_text(&local_host_status_text(&self.model)),
                 ]
-                .spacing(tokens::SPACE_3),
-            )
+                .spacing(tokens::SPACE_1)
+                .width(Fill),
+                action_button(hosting_label, hosting_action, hosting),
+            ]
+            .spacing(tokens::SPACE_2)
+            .align_y(iced::Alignment::Center),
+            muted_text(if host_controls {
+                "The local host agent manages sharing and device permissions."
+            } else {
+                "Demo mode simulates sharing and permissions on this computer."
+            })
+        ];
+        let mut choices = row![].spacing(tokens::SPACE_1);
+        for (quality, label) in [
+            (QualityPreset::Auto, "Auto"),
+            (QualityPreset::P480, "480p"),
+            (QualityPreset::P720, "720p"),
+            (QualityPreset::P1080, "1080p"),
+        ] {
+            choices = choices.push(action_button(
+                label,
+                Some(Message::Action(UserAction::SetDefaultQuality(quality))),
+                quality == self.model.default_quality,
+            ));
+        }
+        let stream = column![
+            choices,
+            muted_text("Applies to new connections. The host decides the final quality at 30 fps.")
+        ];
+        let startup = column![
+            checkbox(self.model.autostart_enabled)
+                .label("Start Racc Connect at sign-in")
+                .size(tokens::SUBHEAD)
+                .text_size(tokens::BODY_SIZE)
+                .on_toggle(|enabled| Message::Action(UserAction::SetAutostart(enabled))),
+            muted_text("Applies only to your local user account."),
+            action_button(
+                "About and third-party notices",
+                Some(Message::Action(UserAction::About)),
+                false
+            ),
+        ];
+        let sections = column![
+            group(Icon::Monitor, "Hosting", host),
+            group(Icon::Chart, "Default stream quality", stream),
+            group(Icon::Keyboard, "Input and clipboard", preferences),
+            group(Icon::Network, "Device access", allowlist)
+        ];
+        #[cfg(target_os = "macos")]
+        let sections = sections.push(group(
+            Icon::Settings,
+            "System permissions",
+            self.mac_permission_controls(),
+        ));
+        let sections = sections
+            .push(group(Icon::Settings, "Application", startup))
+            .spacing(tokens::SPACE_3)
+            .padding(iced::Padding::ZERO.right(tokens::SPACE_3));
+        container(
+            column![
+                row![
+                    strong("Settings", tokens::TITLE_SIZE),
+                    iced::widget::Space::new().width(Fill),
+                    action_button(
+                        "Back to session",
+                        Some(Message::Action(UserAction::Session)),
+                        false
+                    )
+                ]
+                .align_y(iced::Alignment::Center),
+                scrollable(sections)
+                    .direction(scrollable::Direction::Vertical(thin_bar()))
+                    .height(Fill)
+                    .style(scroll_style)
+            ]
+            .spacing(tokens::SPACE_3)
             .height(Fill),
         )
         .height(Fill)
@@ -2945,29 +3078,41 @@ impl App {
     fn about_page(&self) -> iced::widget::Container<'static, Message> {
         let notices = include_str!("../../../THIRD_PARTY_LICENSES.md");
         let assets = include_str!("../../../docs/ASSETS.md");
+        let document = |body: &'static str| {
+            container(
+                scrollable(
+                    container(text(body).size(tokens::META_SIZE))
+                        .padding(iced::Padding::ZERO.right(tokens::SPACE_3)),
+                )
+                .height(Fill)
+                .style(scroll_style),
+            )
+            .height(Fill)
+            .width(Fill)
+            .padding(tokens::SPACE_3)
+            .style(panel_style(tokens::SURFACE))
+        };
         container(
             column![
                 row![
-                    text("About Racc Connect").size(tokens::HEADER_SIZE),
+                    strong("About", tokens::TITLE_SIZE),
                     iced::widget::Space::new().width(Fill),
                     action_button("Back to settings", Some(Message::Action(UserAction::Settings)), false),
                 ]
                 .align_y(iced::Alignment::Center),
-                muted_text("Native Rust remote desktop viewer and host controls."),
-                section_label("DISTRIBUTION"),
-                muted_text("Project license and distribution terms are undecided. No license file is published."),
+                container(column![
+                    row![icon(Icon::Monitor,tokens::ACCENT),strong("Racc Connect",tokens::SUBHEAD),
+                        iced::widget::Space::new().width(Fill),muted_text(&format!("v{}",env!("CARGO_PKG_VERSION")))]
+                        .spacing(tokens::SPACE_2).align_y(iced::Alignment::Center),
+                    muted_text("Native remote desktop viewer and host controls."),
+                    muted_text("Project licensing and distribution terms are undecided. No license file has been published.")
+                ].spacing(tokens::SPACE_2)).width(Fill).padding(tokens::SPACE_3).style(panel_style(tokens::SURFACE)),
                 section_label("THIRD-PARTY NOTICES"),
-                container(scrollable(text(notices).size(tokens::META_SIZE)).height(Fill).style(scroll_style))
-                    .height(Fill)
-                    .padding(tokens::SPACE_2)
-                    .style(panel_style(tokens::CARD)),
-                section_label("PROJECT ARTWORK AND ATTRIBUTION"),
-                container(scrollable(text(assets).size(tokens::META_SIZE)).height(160).style(scroll_style))
-                    .height(160)
-                    .padding(tokens::SPACE_2)
-                    .style(panel_style(tokens::CARD)),
+                document(notices).height(iced::Length::FillPortion(2)),
+                section_label("ARTWORK AND ATTRIBUTION"),
+                document(assets),
             ]
-            .spacing(tokens::SPACE_2)
+            .spacing(tokens::SPACE_3)
             .height(Fill),
         )
         .height(Fill)
@@ -2977,150 +3122,209 @@ impl App {
 
     fn telemetry_sidebar(&self) -> iced::widget::Container<'static, Message> {
         if self.model.telemetry_sidebar_collapsed {
-            return container(tooltip(
-                action_button(
-                    "‹",
-                    Some(Message::Action(UserAction::ToggleTelemetrySidebar)),
-                    false,
-                ),
-                text("Expand live telemetry"),
-                iced::widget::tooltip::Position::Left,
+            return container(icon_button(
+                Icon::Back,
+                "Show performance",
+                Some(Message::Action(UserAction::ToggleTelemetrySidebar)),
+                false,
             ))
             .height(Fill)
-            .padding(tokens::SPACE_2)
+            .padding(tokens::SPACE_1)
             .style(panel_style(tokens::SIDEBAR));
         }
+        use trends::{Metric::*, Tab};
         let session = self.model.core.telemetry.session;
         let host = self.model.core.telemetry.host;
-        let rtt = session
-            .last_rtt_us
-            .map_or_else(|| "—".to_owned(), |us| format!("{} ms", us / 1_000));
-        let loss = format!("{:.2}%", session.loss_fraction * 100.0);
-        let frame_loss = format!("{:.2}%", session.frame_loss_fraction * 100.0);
-        let bitrate = format!("{:.1}", session.bitrate_bps as f64 / 1_000_000.0);
-        let loss_color = if session.loss_fraction > tokens::LOSS_WARNING_FRACTION {
-            tokens::OFFLINE
-        } else {
-            tokens::ONLINE
-        };
-        let state_label = format!("{:?}", session.connection_state);
-        let state_color = if state_label.to_ascii_lowercase().contains("connected") {
+        let connected = session.connection_state == racc_telemetry::ConnectionState::Connected;
+        let state_color = if connected {
             tokens::ONLINE
         } else {
             tokens::MUTED
         };
-        let mut events = column![].spacing(tokens::SPACE_2);
-        if let Some(notification) = &self.model.notification {
-            events = events.push(
-                container(
-                    text(notification.clone())
-                        .size(tokens::META_SIZE)
-                        .color(tokens::OFFLINE),
-                )
-                .padding(tokens::SPACE_2)
-                .style(panel_style(tokens::ACCENT_WASH)),
-            );
+        let mut tabs = row![].spacing(tokens::SPACE_1);
+        for (tab, label) in [
+            (Tab::Stream, "Stream"),
+            (Tab::Network, "Network"),
+            (Tab::Host, "Host"),
+            (Tab::Events, "Events"),
+        ] {
+            tabs = tabs.push(action_button(
+                label,
+                Some(Message::Tab(tab)),
+                self.tab == tab,
+            ));
         }
-        for event in self
+        let mut content = column![].spacing(tokens::SPACE_3).width(Fill);
+        // Simulated events rotate frequently. Keep the chart inspection area
+        // stationary and show those notices alongside the event history.
+        if let Some(note) = self
             .model
-            .core
-            .telemetry
-            .events
-            .events()
-            .iter()
-            .rev()
-            .take(8)
+            .notification
+            .as_ref()
+            .filter(|_| self.core.is_live() || self.tab == Tab::Events)
         {
-            let detail = row![
-                text("•").color(tokens::ACCENT),
-                column![
-                    text(format!(
-                        "{}  ·  {:?}",
-                        event_timestamp_label(event.ts_us),
-                        event.kind
-                    ))
-                    .size(tokens::META_SIZE),
-                    muted_text(&event.detail),
+            content = content.push(
+                row![
+                    text(note.clone())
+                        .width(Fill)
+                        .size(tokens::META_SIZE)
+                        .color(tokens::AMBER),
+                    icon_button(Icon::Close, "Dismiss", Some(Message::DismissNotice), false)
                 ]
-                .spacing(tokens::SPACE_1),
-            ]
-            .spacing(tokens::SPACE_2)
-            .align_y(iced::Alignment::Start);
-            events = events.push(
-                container(detail)
-                    .width(Fill)
-                    .padding(tokens::SPACE_2)
-                    .style(panel_style(tokens::CARD)),
+                .align_y(iced::Alignment::Center),
             );
         }
-        if self.model.core.telemetry.events.events().is_empty() {
-            events = events.push(muted_text("No recent session events"));
+        if self.tab != Tab::Events && connected {
+            let mut ranges = row![
+                muted_text("History"),
+                iced::widget::Space::new().width(Fill)
+            ]
+            .align_y(iced::Alignment::Center);
+            for secs in [15, 30, 60] {
+                ranges = ranges.push(action_button(
+                    &format!("{secs}s"),
+                    Some(Message::Range(secs)),
+                    self.range == secs,
+                ));
+            }
+            content = content.push(ranges);
+            let metrics: &[_] = match self.tab {
+                Tab::Stream => &[Latency, Receive, Frames],
+                Tab::Network => &[Jitter, Packets, FrameLoss, Smoothed],
+                Tab::Host => &[Cpu, Process, Send],
+                Tab::Events => &[],
+            };
+            for &metric in metrics {
+                let plot = self.history.plot(metric, self.range);
+                let value = plot.value();
+                let summary = plot.summary();
+                content = content.push(
+                    container(
+                        column![
+                            row![
+                                strong(metric.label(), tokens::BODY_SIZE),
+                                iced::widget::Space::new().width(Fill),
+                                strong(value, tokens::BODY_SIZE).color(plot.color())
+                            ]
+                            .align_y(iced::Alignment::Center),
+                            iced::widget::canvas::Canvas::new(plot)
+                                .width(Fill)
+                                .height(tokens::PLOT_HEIGHT),
+                            muted_text(&summary),
+                        ]
+                        .spacing(tokens::SPACE_2),
+                    )
+                    .width(Fill)
+                    .padding(tokens::SPACE_3)
+                    .style(panel_style(tokens::SURFACE)),
+                );
+            }
+            let path = match session.path {
+                racc_telemetry::PathKind::Direct => "Direct",
+                racc_telemetry::PathKind::Derp => "DERP",
+                _ => "Unknown",
+            };
+            let rows = match self.tab {
+                Tab::Stream => vec![
+                    ("Connection", path.into()),
+                    (
+                        "Packet loss",
+                        format!("{:.2}%", session.loss_fraction * 100.),
+                    ),
+                    ("Codec", friendly(&format!("{:?}", session.codec))),
+                    ("Decoder", friendly(&format!("{:?}", session.decoder))),
+                    ("Stream epoch", session.epoch.to_string()),
+                ],
+                Tab::Network => vec![
+                    ("Route", path.into()),
+                    (
+                        "Minimum RTT",
+                        session
+                            .min_rtt_us
+                            .map_or_else(|| "—".into(), |n| format!("{:.1} ms", n as f32 / 1000.)),
+                    ),
+                    (
+                        "RTT variation",
+                        session
+                            .rttvar_us
+                            .map_or_else(|| "—".into(), |n| format!("{:.1} ms", n / 1000.)),
+                    ),
+                ],
+                Tab::Host if host.width > 0 => vec![
+                    ("Capture", friendly(&format!("{:?}", host.capture_backend))),
+                    ("Encoder", friendly(&format!("{:?}", host.encoder))),
+                    ("Resolution", format!("{} × {}", host.width, host.height)),
+                    (
+                        "Refresh",
+                        format!("{:.0} Hz", host.refresh_mhz as f32 / 1000.),
+                    ),
+                    (
+                        "Target",
+                        format!("{:.2} Mbps", host.target_bitrate_kbps as f32 / 1000.),
+                    ),
+                ],
+                _ => vec![],
+            };
+            for (label, value) in rows {
+                content = content.push(telemetry_line(label, value));
+            }
+        } else if self.tab == Tab::Events {
+            let events = self.model.core.telemetry.events.events();
+            if events.is_empty() {
+                content = content.push(muted_text("No session events yet"));
+            }
+            for event in events.iter().rev() {
+                content = content.push(
+                    column![
+                        row![
+                            strong(friendly(&format!("{:?}", event.kind)), tokens::BODY_SIZE),
+                            iced::widget::Space::new().width(Fill),
+                            muted_text(&event_timestamp_label(event.ts_us))
+                        ]
+                        .align_y(iced::Alignment::Center),
+                        muted_text(&event.detail),
+                        iced::widget::rule::horizontal(tokens::BORDER_WIDTH)
+                    ]
+                    .spacing(tokens::SPACE_2),
+                );
+            }
+        } else {
+            content = content
+                .push(strong("No active stream", tokens::BODY_SIZE))
+                .push(muted_text(
+                    "Connect to a computer to see live performance and network history.",
+                ));
         }
         container(
             column![
                 row![
-                    section_label("LIVE TELEMETRY"),
+                    strong("Performance", tokens::SUBHEAD),
                     iced::widget::Space::new().width(Fill),
-                    action_button(
-                        "›",
+                    icon_button(
+                        Icon::Next,
+                        "Hide performance",
                         Some(Message::Action(UserAction::ToggleTelemetrySidebar)),
-                        false,
-                    ),
+                        false
+                    )
                 ]
                 .align_y(iced::Alignment::Center),
-                section_label("SESSION"),
-                status_pill(&state_label.to_uppercase(), state_color),
                 row![
-                    metric_card("RTT", rtt, tokens::TEXT),
-                    metric_card("FRAME LOSS", frame_loss, loss_color),
+                    status_pill(&format!("{:?}", session.connection_state), state_color),
+                    iced::widget::Space::new().width(Fill),
+                    muted_text(if !self.core.is_live() {
+                        "Demo data"
+                    } else if connected {
+                        "Live data"
+                    } else {
+                        "Waiting"
+                    })
                 ]
-                .spacing(tokens::SPACE_2),
-                row![
-                    metric_card("PACKET LOSS", loss, loss_color),
-                    metric_card("RX · Mbps", bitrate, tokens::ACCENT),
-                ]
-                .spacing(tokens::SPACE_2),
-                row![
-                    metric_card("FPS", format!("{:.0}", session.fps), tokens::TEXT),
-                    metric_card("EPOCH", session.epoch.to_string(), tokens::TEXT),
-                ]
-                .spacing(tokens::SPACE_2),
-                section_label("HOST"),
-                container(
-                    column![
-                        telemetry_line("CPU", format!("{:.1}%", host.cpu_pct_x10 as f32 / 10.0)),
-                        telemetry_line(
-                            "Process",
-                            host.process_cpu_pct_x10.map_or_else(
-                                || "Unknown".to_owned(),
-                                |percent| format!("{:.1}%", percent as f32 / 10.0),
-                            ),
-                        ),
-                        telemetry_line("Capture", format!("{:?}", host.capture_backend)),
-                        telemetry_line("Encoder", format!("{:?}", host.encoder)),
-                        telemetry_line("Resolution", format!("{}×{}", host.width, host.height)),
-                        telemetry_line(
-                            "Refresh",
-                            format!("{:.0} Hz", host.refresh_mhz as f32 / 1_000.0)
-                        ),
-                        telemetry_line(
-                            "Target",
-                            format!("{:.1} Mbps", host.target_bitrate_kbps as f32 / 1_000.0),
-                        ),
-                        telemetry_line(
-                            "Host TX",
-                            format!("{:.1} Mbps", host.actual_bitrate_kbps as f32 / 1_000.0),
-                        ),
-                        telemetry_line("Codec", format!("{:?}", session.codec)),
-                        telemetry_line("Decoder", format!("{:?}", session.decoder)),
-                        telemetry_line("Path", format!("{:?}", session.path)),
-                    ]
-                    .spacing(tokens::SPACE_2),
-                )
-                .padding(tokens::SPACE_2)
-                .style(panel_style(tokens::SURFACE)),
-                section_label("EVENTS"),
-                scrollable(events).height(Fill).style(scroll_style),
+                .align_y(iced::Alignment::Center),
+                tabs,
+                scrollable(content)
+                    .direction(scrollable::Direction::Vertical(thin_bar()))
+                    .height(Fill)
+                    .style(scroll_style)
             ]
             .spacing(tokens::SPACE_2)
             .height(Fill),
@@ -3214,75 +3418,45 @@ fn local_panel(model: &ViewModel, live: bool, live_input_ready: bool) -> Element
     };
     container(
         column![
+            strong(model.core.local_device_name.clone(), tokens::BODY_SIZE),
+            row![dot(status_color), muted_text(&local_status)]
+                .spacing(tokens::SPACE_1)
+                .align_y(iced::Alignment::Center),
             row![
-                section_label("THIS DEVICE"),
-                iced::widget::Space::new().width(Fill),
-                status_pill(&local_status, status_color),
-            ]
-            .align_y(iced::Alignment::Center),
-            text(model.core.local_device_name.clone()).size(tokens::BODY_SIZE),
-            row![
-                action_button(
-                    if model.keyboard_capture_active {
-                        "⌨ Keys on"
-                    } else if model.keyboard_capture {
-                        "⌨ Keys armed"
-                    } else {
-                        "⌨ Keys"
-                    },
+                icon_button(
+                    Icon::Keyboard,
+                    "Keyboard capture",
                     (!live || live_input_ready || model.keyboard_capture).then_some(
-                        Message::Action(UserAction::SetKeyboardCapture(!model.keyboard_capture,)),
+                        Message::Action(UserAction::SetKeyboardCapture(!model.keyboard_capture))
                     ),
-                    model.keyboard_capture,
+                    model.keyboard_capture
                 ),
-                action_button(
-                    if model.mouse_capture_active {
-                        "⌖ Pointer on"
-                    } else if model.mouse_capture {
-                        "⌖ Pointer armed"
-                    } else {
-                        "⌖ Pointer"
-                    },
+                icon_button(
+                    Icon::Mouse,
+                    "Pointer capture",
                     (!live || live_input_ready || model.mouse_capture).then_some(Message::Action(
-                        UserAction::SetMouseCapture(!model.mouse_capture,)
-                    ),),
-                    model.mouse_capture,
+                        UserAction::SetMouseCapture(!model.mouse_capture)
+                    )),
+                    model.mouse_capture
                 ),
-            ]
-            .spacing(tokens::SPACE_1),
-            row![
-                tooltip(
-                    button(text("Audio  ·  not supported").size(tokens::META_SIZE))
-                        .padding(tokens::SPACE_1)
-                        .style(|_theme: &Theme, _status| button::Style {
-                            background: Some(Background::Color(tokens::SURFACE)),
-                            text_color: tokens::MUTED,
-                            border: Border {
-                                color: tokens::BORDER,
-                                width: tokens::BORDER_WIDTH,
-                                radius: tokens::RADIUS_SMALL.into(),
-                            },
-                            ..Default::default()
-                        }),
-                    text("Audio is not supported"),
-                    iced::widget::tooltip::Position::Top,
-                ),
+                icon_button(Icon::Audio, "Audio is not supported", None, false),
                 iced::widget::Space::new().width(Fill),
-                action_button(
+                icon_button(
+                    Icon::Settings,
                     "Settings",
                     Some(Message::Action(UserAction::Settings)),
-                    model.page == Page::Settings,
+                    model.page == Page::Settings
                 ),
             ]
-            .align_y(iced::Alignment::Center),
+            .spacing(tokens::SPACE_1)
         ]
-        .spacing(tokens::SPACE_2),
+        .spacing(tokens::SPACE_1),
     )
+    .width(Fill)
     .padding(tokens::SPACE_2)
-    .style(panel_style(tokens::CARD))
+    .style(panel_style(tokens::SURFACE))
     .into()
 }
-
 fn compact_local_panel(
     model: &ViewModel,
     live: bool,
@@ -3293,81 +3467,41 @@ fn compact_local_panel(
         model.core.local_device_name,
         local_host_status_text(model)
     );
-    let audio = tooltip(
-        button(text("♪"))
-            .padding(tokens::SPACE_1)
-            .style(|_theme: &Theme, _status| button::Style {
-                text_color: tokens::MUTED,
-                ..Default::default()
-            }),
-        text("Audio is not supported"),
-        iced::widget::tooltip::Position::Right,
-    );
     column![
-        tooltip(
-            action_button("▣", None, false),
-            text(local_label),
-            iced::widget::tooltip::Position::Right,
+        icon_button(Icon::Monitor, &local_label, None, false),
+        icon_button(
+            Icon::Keyboard,
+            "Keyboard capture",
+            (!live || live_input_ready || model.keyboard_capture).then_some(Message::Action(
+                UserAction::SetKeyboardCapture(!model.keyboard_capture)
+            )),
+            model.keyboard_capture
         ),
-        tooltip(
-            action_button(
-                "⌨",
-                (!live || live_input_ready || model.keyboard_capture).then_some(Message::Action(
-                    UserAction::SetKeyboardCapture(!model.keyboard_capture)
-                )),
-                model.keyboard_capture,
-            ),
-            text(if model.keyboard_capture_active {
-                "Keyboard capture active"
-            } else if model.keyboard_capture {
-                "Keyboard capture armed; focus the viewer to resume"
-            } else if live && !live_input_ready {
-                "Keyboard capture is available when the stream is ready"
-            } else {
-                "Keyboard capture"
-            }),
-            iced::widget::tooltip::Position::Right,
+        icon_button(
+            Icon::Mouse,
+            "Pointer capture",
+            (!live || live_input_ready || model.mouse_capture).then_some(Message::Action(
+                UserAction::SetMouseCapture(!model.mouse_capture)
+            )),
+            model.mouse_capture
         ),
-        tooltip(
-            action_button(
-                "⌖",
-                (!live || live_input_ready || model.mouse_capture).then_some(Message::Action(
-                    UserAction::SetMouseCapture(!model.mouse_capture)
-                )),
-                model.mouse_capture,
-            ),
-            text(if live {
-                "Pointer capture uses the rendered video surface bounds"
-            } else {
-                "Pointer capture"
-            }),
-            iced::widget::tooltip::Position::Right,
-        ),
-        audio,
-        tooltip(
-            action_button(
-                "⚙",
-                Some(Message::Action(UserAction::Settings)),
-                model.page == Page::Settings,
-            ),
-            text("Settings"),
-            iced::widget::tooltip::Position::Right,
-        ),
+        icon_button(Icon::Audio, "Audio is not supported", None, false),
+        icon_button(
+            Icon::Settings,
+            "Settings",
+            Some(Message::Action(UserAction::Settings)),
+            model.page == Page::Settings
+        )
     ]
     .spacing(tokens::SPACE_1)
     .into()
 }
+
 fn quality_controls(
     device_id: Option<DeviceId>,
     selected_quality: QualityPreset,
-    is_default: bool,
 ) -> Element<'static, Message> {
-    let heading = if is_default {
-        "DEFAULT QUALITY"
-    } else {
-        "QUALITY"
-    };
-    let mut controls = row![section_label(heading)]
+    let mut controls = row![section_label("QUALITY")]
         .spacing(tokens::SPACE_1)
         .align_y(iced::Alignment::Center);
     for (quality, label) in [
@@ -3376,13 +3510,9 @@ fn quality_controls(
         (QualityPreset::P1080, "1080p"),
         (QualityPreset::Auto, "Auto"),
     ] {
-        let action = if is_default {
-            Some(Message::Action(UserAction::SetDefaultQuality(quality)))
-        } else {
-            device_id
-                .as_ref()
-                .map(|_| Message::Action(UserAction::SetQuality(quality)))
-        };
+        let action = device_id
+            .as_ref()
+            .map(|_| Message::Action(UserAction::SetQuality(quality)));
         let selected = selected_quality == quality;
         controls = controls.push(action_button(label, action, selected));
     }
@@ -3446,14 +3576,14 @@ fn empty_session_widget(
                     )),
                 ),
                 TopologyEmptyStatus::AwaitingTopology => (
-                    "TOPOLOGY PENDING",
+                    "WAITING FOR DISPLAYS",
                     tokens::ACCENT,
                     "Waiting for display information",
                     "The session is connected. The host has not reported its monitors yet.",
                     None,
                 ),
                 TopologyEmptyStatus::RequestTopology => (
-                    "TOPOLOGY PENDING",
+                    "WAITING FOR DISPLAYS",
                     tokens::ACCENT,
                     "Request this computer’s displays",
                     "Connect to ask the host for its current monitors. The display list will appear here when the host responds.",
@@ -3468,7 +3598,7 @@ fn empty_session_widget(
             "DISPLAY REQUIRED",
             tokens::MUTED,
             "Choose a display",
-            "Select one of this computer’s displays from the monitor list above.",
+            "Choose a display in the sidebar or open the monitor menu.",
             None,
         ),
         (Some(device), Some(_)) if !device.online => (
@@ -3495,7 +3625,7 @@ fn empty_session_widget(
             "DISPLAY OFFLINE",
             tokens::OFFLINE,
             "This display is unavailable",
-            "Choose another active display from the monitor list above.",
+            "Choose another active display in the sidebar or monitor menu.",
             None,
         ),
         (Some(_), Some(_)) if connected => (
@@ -3518,13 +3648,16 @@ fn empty_session_widget(
     };
     let mut content = column![
         status_pill(state, color),
-        text(title).size(tokens::HEADER_SIZE),
-        text(detail).size(tokens::BODY_SIZE).color(tokens::MUTED),
+        strong(title, tokens::HEADER_SIZE).center(),
+        text(detail)
+            .size(tokens::BODY_SIZE)
+            .color(tokens::MUTED)
+            .center(),
     ]
     .spacing(tokens::SPACE_2)
     .align_x(iced::Alignment::Center);
     if let Some((label, message)) = action {
-        content = content.push(action_button(label, Some(message), false));
+        content = content.push(action_button(label, Some(message), true));
     }
     let card = container(content)
         .max_width(tokens::EMPTY_STATE_MAX_WIDTH)
@@ -3587,11 +3720,14 @@ fn overlay_widget(overlay: &SessionOverlay) -> Element<'static, Message> {
     let Some(message) = overlay_message(overlay) else {
         return iced::widget::Space::new().width(Fill).height(Fill).into();
     };
-    container(text(message).size(tokens::BODY_SIZE))
+    let banner = container(text(message).size(tokens::BODY_SIZE).center())
         .padding(tokens::SPACE_3)
-        .style(panel_style(tokens::CARD))
+        .max_width(tokens::EMPTY_STATE_MAX_WIDTH)
+        .style(panel_style(tokens::CARD));
+    container(banner)
+        .padding(tokens::SPACE_3)
         .center_x(Fill)
-        .center_y(Fill)
+        .align_bottom(Fill)
         .into()
 }
 
@@ -3624,7 +3760,7 @@ fn session_status(
 fn status_pill(label: &str, color: Color) -> Element<'static, Message> {
     container(
         row![
-            text("●").size(tokens::META_SIZE).color(color),
+            dot(color),
             text(label.to_owned())
                 .size(tokens::META_SIZE)
                 .color(tokens::TEXT),
@@ -3637,20 +3773,37 @@ fn status_pill(label: &str, color: Color) -> Element<'static, Message> {
     .into()
 }
 
-fn metric_card(label: &str, value: String, color: Color) -> Element<'static, Message> {
-    container(
-        column![
-            muted_text(label),
-            text(value).size(tokens::METRIC_SIZE).color(color),
-        ]
-        .spacing(tokens::SPACE_1),
-    )
-    .width(Fill)
-    .padding(tokens::SPACE_2)
-    .style(panel_style(tokens::CARD))
-    .into()
+fn strong(label: impl Into<String>, size: f32) -> iced::widget::Text<'static> {
+    text(label.into()).size(size).font(iced::Font {
+        weight: iced::font::Weight::Semibold,
+        ..iced::Font::with_name(if cfg!(windows) {
+            "Segoe UI"
+        } else {
+            "Helvetica Neue"
+        })
+    })
 }
-
+fn friendly(value: &str) -> String {
+    match value {
+        "H264" => "H.264".into(),
+        "MacOs" => "macOS".into(),
+        "Dxgi" => "DXGI".into(),
+        "MediaFoundationHw" => "Media Foundation · HW".into(),
+        "MediaFoundationHardwareMft" => "Media Foundation · HW MFT".into(),
+        "MediaFoundationSynchronousMft" => "Media Foundation · Sync".into(),
+        "ScreenCaptureKit" | "VideoToolbox" | "OpenH264" => value.into(),
+        _ => {
+            let mut name = String::new();
+            for ch in value.chars() {
+                if ch.is_uppercase() && !name.is_empty() {
+                    name.push(' ');
+                }
+                name.push(ch);
+            }
+            name
+        }
+    }
+}
 fn telemetry_line(label: &str, value: String) -> Element<'static, Message> {
     row![
         muted_text(label),
@@ -3661,16 +3814,87 @@ fn telemetry_line(label: &str, value: String) -> Element<'static, Message> {
     .align_y(iced::Alignment::Center)
     .into()
 }
-fn divider_label(label: &str) -> Element<'static, Message> {
-    text(label.to_owned())
-        .size(tokens::SECTION_SIZE)
-        .color(tokens::MUTED)
+fn monogram(name: &str) -> String {
+    let mut words = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty());
+    let first = words.next().unwrap_or("PC");
+    let mut chars = first.chars();
+    let a = chars.next().unwrap_or('P');
+    let b = words
+        .next()
+        .and_then(|s| s.chars().next())
+        .or_else(|| chars.next());
+    std::iter::once(a)
+        .chain(b)
+        .flat_map(char::to_uppercase)
+        .take(2)
+        .collect()
+}
+fn dot(color: Color) -> Element<'static, Message> {
+    container(iced::widget::Space::new())
+        .width(tokens::SPACE_3)
+        .height(tokens::SPACE_3)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(color)),
+            border: Border {
+                color: tokens::RAIL,
+                width: tokens::FOCUS_RING_WIDTH,
+                radius: tokens::RADIUS_MEDIUM.into(),
+            },
+            ..Default::default()
+        })
         .into()
 }
+fn icon_button(
+    i: Icon,
+    label: &str,
+    action: Option<Message>,
+    selected: bool,
+) -> Element<'static, Message> {
+    let c = if action.is_none() {
+        tokens::MUTED
+    } else if selected {
+        tokens::ACCENT
+    } else {
+        tokens::TEXT
+    };
+    tooltip(
+        action_button_widget(icon(i, c), action, selected, format!("icon:{label}")),
+        text(label.to_owned()).size(tokens::META_SIZE),
+        iced::widget::tooltip::Position::FollowCursor,
+    )
+    .gap(tokens::SPACE_3)
+    .padding(tokens::SPACE_2)
+    .delay(Duration::from_millis(350))
+    .style(panel_style(tokens::CARD))
+    .into()
+}
+fn nav(
+    i: Icon,
+    label: &str,
+    state: &str,
+    action: Option<Message>,
+    selected: bool,
+) -> Element<'static, Message> {
+    let c = if selected {
+        tokens::ACCENT
+    } else {
+        tokens::MUTED
+    };
+    let item = row![
+        icon(i, c),
+        text(label.to_owned()).size(tokens::BODY_SIZE),
+        iced::widget::Space::new().width(Fill),
+        text(state.to_owned()).size(tokens::META_SIZE).color(c)
+    ]
+    .spacing(tokens::SPACE_2)
+    .align_y(iced::Alignment::Center);
+    action_button_widget(item, action, selected, format!("nav:{label}"))
+}
 fn section_label(label: &str) -> Element<'static, Message> {
-    text(label.to_owned())
-        .size(tokens::SECTION_SIZE)
-        .color(tokens::ACCENT)
+    strong(label, tokens::SECTION_SIZE)
+        .color(tokens::MUTED)
         .into()
 }
 fn muted_text(label: &str) -> Element<'static, Message> {
@@ -3692,7 +3916,12 @@ fn action_button(
         caller.line(),
         caller.column()
     );
-    action_button_widget(text(label.to_owned()), action, selected, focus_id)
+    action_button_widget(
+        text(label.to_owned()).size(tokens::BODY_SIZE),
+        action,
+        selected,
+        focus_id,
+    )
 }
 
 fn action_button_widget<'a>(
@@ -3707,16 +3936,14 @@ fn action_button_widget<'a>(
             .padding(tokens::SPACE_2)
             .style(move |_theme: &Theme, status| {
                 let (background, border_color, border_width) = match status {
-                    button::Status::Hovered => {
-                        (tokens::HOVER, tokens::ACCENT, tokens::BORDER_WIDTH)
-                    }
+                    button::Status::Hovered => (tokens::HOVER, Color::TRANSPARENT, 0.),
                     button::Status::Pressed => {
                         (tokens::ACCENT_FILL, tokens::ACCENT, tokens::BORDER_WIDTH)
                     }
                     button::Status::Disabled if selected => {
-                        (tokens::SELECTED, tokens::ACCENT, tokens::BORDER_WIDTH)
+                        (tokens::SELECTED, Color::TRANSPARENT, 0.)
                     }
-                    _ if selected => (tokens::SELECTED, tokens::ACCENT, tokens::BORDER_WIDTH),
+                    _ if selected => (tokens::SELECTED, Color::TRANSPARENT, 0.),
                     _ => (Color::TRANSPARENT, Color::TRANSPARENT, 0.0),
                 };
                 button::Style {
@@ -3749,36 +3976,50 @@ fn action_button_widget<'a>(
 fn danger_button(label: &str, action: Option<Message>) -> Element<'static, Message> {
     let action_for_focus = action.clone();
     FocusableButton::wrap(
-        button(text(label.to_owned()))
-            .padding(tokens::SPACE_2)
-            .style(|_theme: &Theme, status| {
-                let background = match status {
-                    button::Status::Hovered | button::Status::Pressed => tokens::DANGER,
-                    _ => tokens::ACCENT_WASH,
-                };
-                button::Style {
-                    background: Some(Background::Color(background)),
-                    text_color: tokens::TEXT,
-                    border: Border {
-                        color: tokens::DANGER,
-                        width: tokens::BORDER_WIDTH,
-                        radius: tokens::RADIUS_MEDIUM.into(),
-                    },
-                    ..Default::default()
-                }
-            })
-            .on_press_maybe(action),
+        button(
+            row![
+                icon(Icon::Close, tokens::TEXT),
+                strong(label, tokens::BODY_SIZE)
+            ]
+            .spacing(tokens::SPACE_1)
+            .align_y(iced::Alignment::Center),
+        )
+        .padding(tokens::SPACE_2)
+        .style(|_theme: &Theme, status| {
+            let background = match status {
+                button::Status::Disabled => tokens::SURFACE,
+                button::Status::Hovered | button::Status::Pressed => tokens::DANGER,
+                _ => tokens::DANGER_SOFT,
+            };
+            button::Style {
+                background: Some(Background::Color(background)),
+                text_color: tokens::TEXT,
+                border: Border {
+                    color: tokens::DANGER,
+                    width: tokens::BORDER_WIDTH,
+                    radius: tokens::RADIUS_MEDIUM.into(),
+                },
+                ..Default::default()
+            }
+        })
+        .on_press_maybe(action),
         action_for_focus,
         iced::advanced::widget::Id::from(format!("danger:{label}")),
     )
     .into()
+}
+fn thin_bar() -> scrollable::Scrollbar {
+    scrollable::Scrollbar::default()
+        .width(tokens::SPACE_1)
+        .scroller_width(tokens::SPACE_1)
+        .spacing(tokens::SPACE_1)
 }
 fn scroll_style(theme: &Theme, status: scrollable::Status) -> scrollable::Style {
     let mut style = scrollable::default(theme, status);
     for rail in [&mut style.vertical_rail, &mut style.horizontal_rail] {
         rail.background = Some(Background::Color(tokens::MAIN));
         rail.border.color = tokens::BORDER;
-        rail.scroller.background = Background::Color(tokens::MUTED);
+        rail.scroller.background = Background::Color(tokens::HOVER);
         rail.scroller.border.color = tokens::BORDER;
     }
     style
@@ -3790,8 +4031,17 @@ fn panel_style(color: Color) -> impl Fn(&Theme) -> container::Style {
         text_color: Some(tokens::TEXT),
         border: Border {
             color: tokens::BORDER,
-            width: tokens::BORDER_WIDTH,
-            radius: tokens::RADIUS_LARGE.into(),
+            width: if [tokens::SIDEBAR, tokens::MAIN, tokens::RAIL].contains(&color) {
+                0.
+            } else {
+                tokens::BORDER_WIDTH
+            },
+            radius: if [tokens::SIDEBAR, tokens::MAIN, tokens::RAIL].contains(&color) {
+                0.
+            } else {
+                tokens::RADIUS_LARGE
+            }
+            .into(),
         },
         ..Default::default()
     }
@@ -4708,6 +4958,15 @@ mod cache_tests {
 #[cfg(test)]
 mod viewer_input_ui_tests {
     use super::*;
+
+    #[test]
+    fn compact_device_names_and_backend_labels_are_readable() {
+        assert_eq!(monogram("WIN10-GAMING-PC"), "WG");
+        assert_eq!(monogram("WIN10-OFFICE-PC"), "WO");
+        assert_eq!(monogram("..."), "PC");
+        assert_eq!(friendly("MediaFoundationHw"), "Media Foundation · HW");
+        assert_eq!(friendly("DisplaySwitch"), "Display Switch");
+    }
 
     #[test]
     fn reconnecting_overlay_copy_says_retry_is_automatic() {

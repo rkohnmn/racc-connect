@@ -254,6 +254,7 @@ impl ViewModel {
             UserAction::Settings => self.page = Page::Settings,
             UserAction::About => self.page = Page::About,
             UserAction::DiscoverDevices => {
+                self.page = Page::Home;
                 self.discovery_state = DiscoveryState::Refreshing;
                 self.notification = None;
                 return vec![UiCommand::DiscoverDevices];
@@ -296,6 +297,7 @@ impl ViewModel {
                     return Vec::new();
                 };
                 if self.display_available(&device_id, display_id) {
+                    self.page = Page::Session;
                     self.core.selected_display = Some(display_id);
                     self.overlay = SessionOverlay::Switching;
                     return vec![UiCommand::SelectDisplay {
@@ -356,7 +358,14 @@ impl ViewModel {
                 self.keyboard_capture_active = false;
                 self.mouse_capture = false;
                 self.mouse_capture_active = false;
-                self.overlay = SessionOverlay::Reconnecting;
+                self.page = Page::Home;
+                self.overlay = SessionOverlay::None;
+                self.core.telemetry.session.connection_state =
+                    racc_telemetry::ConnectionState::Disconnected;
+                self.core.clipboard_session_active = false;
+                self.core.clipboard_sync_enabled = false;
+                self.stream_dimensions = None;
+                self.notification = None;
                 return vec![UiCommand::Disconnect];
             }
             UserAction::SetHosting(enabled) => {
@@ -765,7 +774,7 @@ impl ViewModel {
                     self.core.clipboard_session_active = false;
                     self.core.clipboard_sync_enabled = false;
                     self.overlay = SessionOverlay::Error(
-                        "The remote session ended; reconnect manually with --connect".to_owned(),
+                        "Session ended. Open Home to select a computer.".to_owned(),
                     );
                 }
                 other => self.notification = Some(format!("Remote session: {other:?}")),
@@ -775,7 +784,7 @@ impl ViewModel {
                 self.core.clipboard_session_active = false;
                 self.core.clipboard_sync_enabled = false;
                 self.overlay = SessionOverlay::Error(
-                    "Connection closed; reconnect manually with --connect".to_owned(),
+                    "Connection closed. Open Home to select a computer.".to_owned(),
                 );
                 self.keyboard_capture = false;
                 self.keyboard_capture_active = false;
@@ -944,6 +953,27 @@ mod tests {
         let mut state = model();
         assert!(state.reduce_action(UserAction::About).is_empty());
         assert_eq!(state.page, Page::About);
+    }
+
+    #[test]
+    fn explicit_disconnect_returns_home_without_a_retry_overlay() {
+        let mut state = model();
+        state.keyboard_capture = true;
+        state.mouse_capture = true;
+        state.core.clipboard_sync_enabled = true;
+        assert_eq!(
+            state.reduce_action(UserAction::Disconnect),
+            vec![UiCommand::Disconnect]
+        );
+        assert_eq!(state.page, Page::Home);
+        assert_eq!(state.overlay, SessionOverlay::None);
+        assert!(
+            !state.mouse_capture && !state.keyboard_capture && !state.core.clipboard_sync_enabled
+        );
+        assert_eq!(
+            state.core.telemetry.session.connection_state,
+            racc_telemetry::ConnectionState::Disconnected
+        );
     }
 
     #[test]

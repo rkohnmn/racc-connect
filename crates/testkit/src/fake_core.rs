@@ -376,7 +376,14 @@ impl FakeCore {
         });
         self.record_event(
             EventKind::DisplaySwitch,
-            format!("Switching to display {display_id:?}."),
+            format!(
+                "Switching to {}.",
+                device
+                    .displays
+                    .iter()
+                    .find(|d| d.id == display_id)
+                    .map_or("the selected display", |d| d.name.as_str())
+            ),
         );
         self.staged_frame = None;
         self.pending_switch = Some(PendingSwitch {
@@ -481,12 +488,12 @@ impl FakeCore {
         self.update_telemetry();
         self.record_event(
             EventKind::QualityAdjustment,
-            format!("The host selected the {:?} demo tier.", self.quality),
+            format!("The host selected {}.", quality_label(self.quality)),
         );
         self.notify(
             NotificationLevel::Info,
             "Quality adjusted",
-            format!("The host selected the {:?} demo tier.", self.quality),
+            format!("The host selected {}.", quality_label(self.quality)),
         );
     }
 
@@ -819,7 +826,7 @@ impl CoreHandle for FakeCore {
                         }
                         self.record_event(
                             EventKind::QualityAdjustment,
-                            format!("The fake stream changed to the {:?} tier.", self.quality),
+                            format!("Demo quality changed to {}.", quality_label(self.quality)),
                         );
                         self.update_telemetry();
                     }
@@ -1032,6 +1039,15 @@ fn display_id(value: u32) -> DisplayId {
     match DisplayId::new(value) {
         Some(id) => id,
         None => unreachable!("static fake display identifiers are nonzero"),
+    }
+}
+
+fn quality_label(quality: QualityPreset) -> &'static str {
+    match quality {
+        QualityPreset::P480 => "480p",
+        QualityPreset::P720 => "720p",
+        QualityPreset::P1080 => "1080p",
+        QualityPreset::Auto => "Auto",
     }
 }
 

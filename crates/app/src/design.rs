@@ -6,6 +6,24 @@ use racc_topology::{letterbox_rect, CoordinateError, RenderedRect};
 pub mod tokens {
     use iced::Color;
 
+    /// Navigation glyph size.
+    pub const ICON_SIZE: f32 = 19.;
+    /// Stroke width on the 24-unit grid.
+    pub const ICON_STROKE: f32 = 1.9;
+    /// Minimum width for a single-row session toolbar.
+    pub const TOOLBAR_BREAKPOINT: f32 = 570.;
+    /// Destructive action idle fill.
+    pub const DANGER_SOFT: Color = Color::from_rgb(0.36, 0.115, 0.17);
+    /// Plot and typography tokens.
+    pub const PLOT_HEIGHT: f32 = 80.;
+    /// Width of the inspection label.
+    pub const PLOT_TOOLTIP_WIDTH: f32 = 154.;
+    /// Navigation title.
+    pub const SUBHEAD: f32 = 18.;
+    /// Bandwidth series.
+    pub const CYAN: Color = Color::from_rgb(0.31, 0.81, 0.97);
+    /// Loss series and attention text.
+    pub const AMBER: Color = Color::from_rgb(1., 0.74, 0.4);
     /// Device rail width in logical pixels.
     pub const DEVICE_RAIL_WIDTH: f32 = 72.0;
     /// Device sidebar width in logical pixels.
@@ -50,8 +68,6 @@ pub mod tokens {
     pub const HEADER_SIZE: f32 = 20.0;
     /// Large workspace title size.
     pub const TITLE_SIZE: f32 = 22.0;
-    /// Metric value size.
-    pub const METRIC_SIZE: f32 = 20.0;
     /// Maximum width for a centered empty-session card.
     pub const EMPTY_STATE_MAX_WIDTH: f32 = 560.0;
     /// Small corner radius.
