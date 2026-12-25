@@ -434,7 +434,7 @@ fn connect_transport_named(pipe_name: &str) -> io::Result<PipeStream> {
     let name = wide_null(pipe_name);
     let deadline = Instant::now() + PIPE_TRANSFER_TIMEOUT;
     loop {
-        // SAFETY: The pipe path is a static NUL-terminated UTF-16 name. The handle is
+        // SAFETY: The pipe path is a live NUL-terminated UTF-16 name. The handle is
         // immediately wrapped for unique ownership. Overlapped mode is paired with an
         // OVERLAPPED event for every read and write below.
         let opened = unsafe {
@@ -562,6 +562,8 @@ fn connect_server_pipe(pipe: HANDLE, stopping: &AtomicBool) -> io::Result<bool> 
 }
 
 pub struct PipeStream {
+    // Each connection owns a fresh instance. CloseHandle preserves buffered
+    // replies for the client; DisconnectNamedPipe would discard unread bytes.
     pipe: OwnedHandle,
     stopping: Option<Arc<AtomicBool>>,
 }
@@ -752,6 +754,60 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_TEST_ROOT: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn native_reply_remains_readable_after_server_handler_returns() {
+        let name = format!(
+            r"\\.\pipe\racc-ipc-test-{}-{}",
+            std::process::id(),
+            NEXT_TEST_ROOT.fetch_add(1, Ordering::Relaxed)
+        );
+        let pipe = create_server_pipe(&name, true).expect("create isolated native pipe");
+        let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let stopping = Arc::new(AtomicBool::new(false));
+            assert!(connect_server_pipe(pipe.0, &stopping).expect("accept native client"));
+            let mut stream = PipeStream::server(pipe, stopping);
+            assert_eq!(
+                racc_core::ipc::read_request(&mut stream).expect("read status request"),
+                IpcRequest::GetStatus
+            );
+            write_server_message(
+                &mut stream,
+                &IpcServerMessage::Response(IpcResponse::Status {
+                    status: HostStatus {
+                        hosting_enabled: true,
+                        helper_state: HelperState::Running,
+                        connected_viewers: 0,
+                        pending_approvals: 0,
+                        screen_recording_granted: None,
+                        accessibility_granted: None,
+                    },
+                }),
+            )
+            .expect("write bounded status response");
+            drop(stream);
+            finished_tx.send(()).expect("signal handler completion");
+        });
+        let mut client = connect_transport_named(&name).expect("connect native client");
+        racc_core::ipc::write_request(&mut client, &IpcRequest::GetStatus)
+            .expect("send status request");
+        // Force the reader to arrive after server teardown, without a timing race.
+        finished_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("server handler completes before the client reads");
+        server.join().expect("server thread completes");
+        assert!(matches!(
+            racc_core::ipc::read_server_message(&mut client),
+            Ok(IpcServerMessage::Response(IpcResponse::Status {
+                status: HostStatus {
+                    hosting_enabled: true,
+                    helper_state: HelperState::Running,
+                    ..
+                }
+            }))
+        ));
+    }
 
     fn test_runtime() -> Arc<Mutex<HostRuntime>> {
         let runtime = HostRuntime::new(
@@ -1032,6 +1088,7 @@ mod tests {
             local_pipe_security_descriptor_sddl(),
             "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)"
         );
+        assert!(!local_pipe_security_descriptor_sddl().contains(";;;IU)"));
         let mode =
             PIPE_TYPE_BYTE.0 | PIPE_READMODE_BYTE.0 | PIPE_WAIT.0 | PIPE_REJECT_REMOTE_CLIENTS.0;
         assert_ne!(mode & PIPE_REJECT_REMOTE_CLIENTS.0, 0);

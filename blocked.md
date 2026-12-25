@@ -19,7 +19,9 @@ See the [private deployment and acceptance guide](docs/PRIVATE_RELEASE.md). The 
 
 [TESTED-FAKE] The viewer refreshes session activity and preserves queued frame epochs. Both endpoints retire silent sockets. [HUMAN-PENDING] Run the [connection and display retest](docs/HARDWARE.md#m7-connection-and-display-recovery-retest).
 
-## M7 paired-screenshot retest order (2026-10-08)
+## Historical M7 paired-screenshot retest order (2026-10-08)
+
+The current pass is Windows-only; this older Mac retest order is retained as history, not the current task.
 
 Both screenshots show peer discovery and Direct-route telemetry, while each session is disconnected. The Windows local host agent is offline; the Mac host agent is shown running. The Mac's fatal `Hello (Busy)` event text is absent from current source, where Busy reconnects after five seconds. Busy can also be legitimate while the host's single viewer slot is occupied. Update both installs, then test Windows viewer → Mac host alone first. End that session before reversing roles. The Windows host-agent IPC status is a separate local diagnostic; it does not block the viewer-only first direction. If Busy repeats on the updated build with no other viewer, capture the installed app/host versions and host-agent logs.
 
