@@ -259,6 +259,10 @@ Capture backend: 0 Unknown, 1 DXGI, 2 WGC, 3 ScreenCaptureKit, 4 CGDisplayStream
 
 Both contain u64 nonce at offset 0 and a u64 timestamp at offset 8. Ping uses sender_ts_us; Pong echoes it as echo_ts_us. Nonce and timestamp support RTT telemetry.
 
+The viewer schedules one Ping per second after HelloAck, including while video is paused. Other inbound traffic does not delay that schedule. Both endpoints watch for five seconds of control silence. Only complete messages count as activity. Partial frames survive socket polls without extending the deadline. Polling and blocking writes can delay timeout detection.
+
+The viewer allows five seconds for HelloAck and another five seconds for the first valid topology. A timeout or failed write retires that TCP connection and starts reconnect backoff. Busy uses a separate five-second retry. On loss the host runs normal disconnect handling, including same-peer reconnect grace. Protocol v5 field layouts are unchanged.
+
 ### 15. CursorShape
 
 | Offset | Size/type | Field |

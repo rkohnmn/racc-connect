@@ -76,6 +76,18 @@ M7 source status: [TESTED-FAKE] Host-agent tests cover authenticated connection/
 Owner-provided Windows and Mac app screenshots on 2026-10-08 show both Tailscale peers online and a Direct path (displayed RTTs: 19 ms on Windows and 9 ms on Mac). The Mac local host agent is shown running; the Windows local host agent is offline with a local IPC error. Both remote sessions are disconnected, no display topology or frames are shown, and the Mac app reports `Hello (Busy)`. These screenshots verify discovery and route telemetry only; live video and input remain unverified. Source fixes now retry Busy handshakes, keep zero-port capability probes from claiming the viewer slot or starting capture, restrict reconnect grace to the original approved peer, and announce live topology changes. The local host-agent IPC status is separate from the remote viewer connection. Retest after pulling the changes on both machines.
 - [ ] [HUMAN-PENDING — M7 RETEST] Pull/rebuild the current source on both machines. Keep the Mac host agent running and Tailscale connected. Test one direction at a time: first, on Windows select the Mac and start the session; wait through one five-second Busy retry if needed. Confirm the display list appears, the session becomes connected, and a live frame/FPS is visible. End that session before testing Mac viewer → Windows host. If Windows is only a viewer, its local host agent may remain offline; the Windows host agent must be running for the reverse direction. If it still fails, send screenshots from both sides showing event lists and connection state. Record the Windows local IPC status separately from the remote session.
 
+### M7 connection and display recovery retest
+
+Build the same revision on both endpoints. Use approved tailnet peers and keep local access to both machines. Put a moving clock and a distinct number on each display with private content hidden. Run once with each Windows PC as host and repeat with the Mac at 720p30 after its native build passes.
+
+- [ ] [HUMAN-PENDING] Watch for 60 seconds without input. Confirm the clock advances, RTT updates and no recurring reconnect appears. Minimize for 30 seconds and restore. Confirm video resumes on the same display.
+- [ ] [HUMAN-PENDING] Alternate displays ten times quickly. The last picture should stay visible until its replacement is ready. Check for an old image reappearing after the switch. In a disposable drawing window verify pointer clicks land only on the selected display after its image appears.
+- [ ] [HUMAN-PENDING] Interrupt the viewer network for 15 seconds without closing the app. Confirm the host releases held input. Restore connectivity and check automatic reconnect, topology, moving video and input mapping. Repeat while minimized and confirm decoding waits for restore.
+- [ ] [HUMAN-PENDING] Exit the viewer unexpectedly. After silence detection and reconnect grace have elapsed, connect a second approved viewer. While it remains active, verify another attempt gets Busy without displacing it. End the active session and check automatic retry.
+- [ ] Record revision, OS builds, host and viewer, route, display IDs, time to reconnect and first moving frame, input release and redacted event timestamps. Record actual timings separately from the five-second protocol timers.
+
+### Additional M7 acceptance checks
+
 - [ ] [HUMAN-PENDING] Verify monitor hot-switching across displays with different resolutions and DPI.
 - [ ] [HUMAN-PENDING] Measure LAN latency with a photodiode, high-speed camera, or on-screen timestamp overlay and record the method.
 - [ ] [HUMAN-PENDING] Verify keyboard layouts beyond US and international input edge cases.

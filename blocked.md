@@ -15,6 +15,10 @@ The implementation and automated checks continue while these items remain open. 
 | Git history hygiene | Current `docs/TRANSPORT_TRACE_M2_5.txt` is redacted, but a repository hygiene scan found two historical blobs with a personal Windows profile path. The source file is clean; history was not rewritten. | Owner decides separately whether to rewrite published history. Private path contents are intentionally not reproduced here. |
 | M11a window streams | Its prompt explicitly says to run after M8 and M10 complete. Their real-machine acceptance and M10 policy/license choices remain open, so the preflight is not satisfied. | Revisit only after M8/M10 acceptance; then follow `docs/goals/M11a.md` in its own ordered goal. |
 
+## M7 recovery follow-up (2026-12-25)
+
+[TESTED-FAKE] The viewer now refreshes session activity and preserves queued frame epochs. Both endpoints retire silent sockets. The original screenshots do not establish the cause of the real failure. [HUMAN-PENDING] Run the [connection and display retest](docs/HARDWARE.md#m7-connection-and-display-recovery-retest) before accepting the viewer. The M6 hosting toggle, Mac host build, license policy and release decisions above remain open.
+
 ## M7 paired-screenshot retest order (2026-10-08)
 
 Both screenshots show peer discovery and Direct-route telemetry, while each session is disconnected. The Windows local host agent is offline; the Mac host agent is shown running. The Mac's fatal `Hello (Busy)` event text is absent from current source, where Busy reconnects after five seconds. Busy can also be legitimate while the host's single viewer slot is occupied. Update both installs, then test Windows viewer → Mac host alone first. End that session before reversing roles. The Windows host-agent IPC status is a separate local diagnostic; it does not block the viewer-only first direction. If Busy repeats on the updated build with no other viewer, capture the installed app/host versions and host-agent logs.
