@@ -10,12 +10,16 @@ use crate::input_worker::{
 };
 use crate::stream_dispatch::{dispatch_frame, DispatchError, FrameEncoder};
 use crate::topology_watch::{changed_topology, TOPOLOGY_POLL_INTERVAL};
-use crate::windows::local_ipc::{run_local_ipc_server, WindowsHostIpcHandler};
+use crate::windows::hosting::{
+    Generation, HostingControl, HostingOwner, HostingPreference, HostingState,
+};
+use crate::windows::local_ipc::{LocalIpcListener, WindowsHostIpcHandler};
 use crate::windows::SystemCpuSampler;
 use racc_capture::windows::WindowsCaptureBackend;
 use racc_capture::{CaptureBackend as CaptureBackendTrait, CaptureEvent, CaptureParams, GpuFrame};
 use racc_clipboard::windows::{ClipboardListener, WindowsClipboard};
 use racc_clipboard::{ClipboardRejection, LocalChangeResult, RemoteChangeResult};
+use racc_core::ipc::HelperState;
 use racc_core::{HostConnectionId, HostRuntime, HostRuntimeEvent, HostSenderObservation};
 use racc_encode::windows::MediaFoundationH264Encoder;
 use racc_encode::windows_software_fallback::WindowsI420Readback;
@@ -65,165 +69,251 @@ pub fn run_foreground_host_with_stop_event(
 }
 
 fn run_foreground_host_inner(stop_signal: Option<Receiver<()>>) -> Result<(), Box<dyn Error>> {
-    let tailscale = TailscaleClient::system();
-    let node = tailscale
-        .self_node()?
-        .filter(|node| node.online)
-        .ok_or_else(|| io::Error::other("Tailscale reports no online local node"))?;
-    let bind_ip = tailscale.self_bind_addr()?;
     let config_root = config_root()?;
-    let displays = WindowsCaptureBackend::new().enumerate_displays()?;
-    if displays.is_empty() {
-        return Err(io::Error::other("Windows reported no active displays").into());
-    }
-    let display_refresh_mhz = displays
-        .iter()
-        .map(|display| (display.display.id(), display.display.refresh_mhz()))
-        .collect::<HashMap<_, _>>();
-    let topology = Topology::new(
-        1,
-        displays
-            .iter()
-            .map(|display| display.display.clone())
-            .collect(),
-        None,
-    )?;
-    let device_name = node
-        .display_name
-        .as_deref()
-        .filter(|name| !name.trim().is_empty())
-        .map(bounded_name)
-        .unwrap_or_else(local_device_name);
-    let capabilities = HelloAck {
-        protocol_version: racc_proto::PROTOCOL_VERSION,
-        status: HelloStatus::Ok,
-        device_name,
-        os: OsType::Windows,
-        app_version: env!("CARGO_PKG_VERSION").to_owned(),
-        codecs: 1,
-        max_height: 1080,
-        features: 1,
-        host_cpu_cores: thread::available_parallelism()
-            .map(|cores| u8::try_from(cores.get()).unwrap_or(u8::MAX))
-            .unwrap_or(1),
-    };
-
-    let runtime = Arc::new(Mutex::new(HostRuntime::new(
-        capabilities,
-        topology.clone(),
-        CONTROL_PORT,
-        HostConfig::default(),
-    )?));
-    lock(&runtime).update_tailscale_address(Some(bind_ip))?;
-
-    let input_worker = HostInputWorker::new(WindowsSendInput::from_environment()?)?;
-    let callback_input = input_worker.handle();
-    let event_input = callback_input.clone();
     let authorizer = Arc::new(Mutex::new(TailscaleAllowlistAuthorizer::open_config_root(
         &config_root,
     )?));
-    let hosting_enabled = Arc::new(AtomicBool::new(true));
-    let (event_tx, event_rx) = mpsc::sync_channel(EVENT_QUEUE_CAPACITY);
-    let callback_tx = event_tx.clone();
-    let mut server = HostControlServer::bind(
-        std::net::SocketAddr::new(bind_ip, CONTROL_PORT),
-        ControlSettings::default(),
-        Arc::clone(&runtime),
-        Arc::clone(&authorizer),
-        move |event| {
-            if let HostAdapterEvent::AuthenticatedMessage {
-                connection_id,
-                message: ControlMessage::InputEvent(input),
-                ..
-            } = &event
-            {
-                let _ = event_input.try_enqueue(*connection_id, *input);
-                return;
-            }
-            if adapter_event_requires_input_release(&event) {
-                event_input.request_deactivate_nonblocking();
-            }
-            let _ = callback_tx.send(event);
-        },
-    )?;
-    let control_sender = server.control_sender();
-    let mut local_ipc_worker = LocalIpcWorker::start(
-        Arc::clone(&runtime),
-        Arc::clone(&authorizer),
-        Arc::clone(&hosting_enabled),
-    )?;
+    let (control, requests) = HostingControl::channel();
+    let mut owner = HostingOwner {
+        control: control.clone(),
+        preference: HostingPreference::new(&config_root),
+        active: None,
+    };
     let command_rx = match stop_signal {
         Some(signal) => start_service_stop_command_reader(signal)?,
         None => start_console_command_reader()?,
     };
-    let mut runner = ForegroundHost {
-        bind_ip,
-        runtime,
-        control_sender,
-        input_worker,
-        input_handle: callback_input,
-        cursor_dispatcher: HostCursorDispatcher::new(),
-        cursor_transport: None,
-        input_topology: None,
-        clipboard: None,
-        active_connection_id: None,
-        display_refresh_mhz,
-        topology,
-        last_topology_scan: Instant::now(),
-        cpu_sampler: SystemCpuSampler::default(),
-        last_stats_report: Instant::now(),
-        last_stats_bytes_total: 0,
-        clipboard_listener: None,
-        clipboard_adapter: WindowsClipboard::new(),
-        clipboard_last_send_attempt_ms: None,
-        capture: WindowsCaptureBackend::new(),
-        capture_running: false,
-        deferred_capture_actions: VecDeque::new(),
-        video_sender: None,
-        active_epoch: None,
-        next_frame_id: 0,
-        video_paused: false,
-        pending_encoder: None,
-        active_encoder: None,
-        encoder_config: None,
-        encoder_software: false,
-        pending_bitrate: None,
-        started_at: Instant::now(),
-        last_tick: Instant::now(),
+    let mut local_ipc_worker = LocalIpcWorker::start(control, Arc::clone(&authorizer))?;
+    let prepare = || RunningHost::prepare(Arc::clone(&authorizer));
+    let mut retry_at = match owner.preference.enabled() {
+        Ok(true) => Some(Instant::now()),
+        Ok(false) => {
+            owner
+                .control
+                .publish(HostingState::Idle(HelperState::Stopped));
+            None
+        }
+        Err(error) => {
+            owner
+                .control
+                .publish(HostingState::Idle(HelperState::NeedsAttention));
+            eprintln!("Could not read hosting preference. Hosting is off: {error}");
+            None
+        }
     };
-
     println!(
-        "Foreground host listening on {}. Allowlist: {}",
-        server.local_addr(),
+        "Local management available. Allowlist: {}",
         allowlist_path(&config_root).display()
     );
-    println!(
-        "Approved peers only. Type `approve <node-id>` to approve a pending peer, or `stop` to stop hosting."
-    );
-    println!("H.264 video uses Media Foundation hardware when available, with an OpenH264 software fallback.");
-
+    println!("Approved peers only. Type `approve <node-id>` or `stop` to quit.");
     loop {
         match command_rx.try_recv() {
             Ok(ConsoleCommand::Stop) | Err(TryRecvError::Disconnected) => break,
             Ok(ConsoleCommand::Approve(peer_key)) => {
-                match server.approve_peer(&peer_key, unix_seconds()) {
-                    Ok(()) => println!(
-                        "Approved {peer_key}. The peer must reconnect before it can open a session."
-                    ),
+                match lock(&authorizer).approve_pending(&peer_key, unix_seconds()) {
+                    Ok(()) => println!("Approved {peer_key}. The peer must reconnect."),
                     Err(error) => eprintln!("could not approve peer: {error}"),
                 }
             }
             Err(TryRecvError::Empty) => {}
         }
-        match event_rx.recv_timeout(Duration::from_millis(8)) {
-            Ok(event) => handle_adapter_event(event, &mut runner)?,
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        if local_ipc_worker
+            .thread
+            .as_ref()
+            .is_some_and(|worker| worker.is_finished())
+        {
+            owner.shutdown()?;
+            return Err(io::Error::other("local management worker exited").into());
         }
-        refresh_topology_if_due(&mut runner)?;
+        if let Ok(request) = requests.try_recv() {
+            let result = owner.set(request.enabled, Some(request.deadline), prepare);
+            if let Err(error) = &result {
+                eprintln!("Could not change hosting: {error}");
+            }
+            retry_at = None;
+            let _ = request.reply.try_send(result.is_ok());
+        }
+        if retry_at.is_some_and(|at| Instant::now() >= at) {
+            // A service may start before Tailscale. Retry startup only if the
+            // profile still permits it, never after an explicit disable.
+            retry_at = None;
+            match owner.preference.enabled() {
+                Ok(true) => {
+                    if let Err(error) = owner.set(true, None, prepare) {
+                        eprintln!("Hosting unavailable, retrying startup: {error}");
+                        retry_at = Some(Instant::now() + Duration::from_secs(15));
+                    }
+                }
+                Ok(false) => owner
+                    .control
+                    .publish(HostingState::Idle(HelperState::Stopped)),
+                Err(_) => owner
+                    .control
+                    .publish(HostingState::Idle(HelperState::NeedsAttention)),
+            }
+        }
+        if let Some(host) = owner.active.as_mut() {
+            if let Err(error) = host.poll() {
+                eprintln!("Hosting interrupted: {error}");
+                owner.shutdown()?;
+                owner
+                    .control
+                    .publish(HostingState::Idle(HelperState::NeedsAttention));
+                retry_at = Some(Instant::now() + Duration::from_secs(15));
+            }
+        } else {
+            thread::sleep(HOST_TICK_INTERVAL);
+        }
+    }
+    drop(requests);
+    owner.shutdown()?;
+    local_ipc_worker.stop();
+    println!("Foreground host stopped.");
+    Ok(())
+}
+
+struct RunningHost {
+    // Drop the receiver before joining producers, including on unwinding.
+    events: Receiver<HostAdapterEvent>,
+    server: HostControlServer<HostRuntime, TailscaleAllowlistAuthorizer>,
+    runner: ForegroundHost,
+}
+
+impl RunningHost {
+    fn prepare(
+        authorizer: Arc<Mutex<TailscaleAllowlistAuthorizer>>,
+    ) -> Result<Self, Box<dyn Error>> {
+        let tailscale = TailscaleClient::system();
+        let node = tailscale
+            .self_node()?
+            .filter(|node| node.online)
+            .ok_or_else(|| io::Error::other("Tailscale reports no online local node"))?;
+        let bind_ip = tailscale.self_bind_addr()?;
+        let displays = WindowsCaptureBackend::new().enumerate_displays()?;
+        if displays.is_empty() {
+            return Err(io::Error::other("Windows reported no active displays").into());
+        }
+        let display_refresh_mhz = displays
+            .iter()
+            .map(|display| (display.display.id(), display.display.refresh_mhz()))
+            .collect::<HashMap<_, _>>();
+        let topology = Topology::new(
+            1,
+            displays
+                .iter()
+                .map(|display| display.display.clone())
+                .collect(),
+            None,
+        )?;
+        let device_name = node
+            .display_name
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+            .map(bounded_name)
+            .unwrap_or_else(local_device_name);
+        let capabilities = HelloAck {
+            protocol_version: racc_proto::PROTOCOL_VERSION,
+            status: HelloStatus::Ok,
+            device_name,
+            os: OsType::Windows,
+            app_version: env!("CARGO_PKG_VERSION").to_owned(),
+            codecs: 1,
+            max_height: 1080,
+            features: 1,
+            host_cpu_cores: thread::available_parallelism()
+                .map(|cores| u8::try_from(cores.get()).unwrap_or(u8::MAX))
+                .unwrap_or(1),
+        };
+
+        let runtime = Arc::new(Mutex::new(HostRuntime::new(
+            capabilities,
+            topology.clone(),
+            CONTROL_PORT,
+            HostConfig::default(),
+        )?));
+
+        let input_worker = HostInputWorker::new(WindowsSendInput::from_environment()?)?;
+        let callback_input = input_worker.handle();
+        let event_input = callback_input.clone();
+        let (callback_tx, event_rx) = mpsc::sync_channel(EVENT_QUEUE_CAPACITY);
+        let server = HostControlServer::bind(
+            std::net::SocketAddr::new(bind_ip, CONTROL_PORT),
+            ControlSettings::default(),
+            Arc::clone(&runtime),
+            authorizer,
+            move |event| {
+                if let HostAdapterEvent::AuthenticatedMessage {
+                    connection_id,
+                    message: ControlMessage::InputEvent(input),
+                    ..
+                } = &event
+                {
+                    let _ = event_input.try_enqueue(*connection_id, *input);
+                    return;
+                }
+                if adapter_event_requires_input_release(&event) {
+                    event_input.request_deactivate_nonblocking();
+                }
+                let _ = callback_tx.send(event);
+            },
+        )?;
+        let control_sender = server.control_sender();
+        let runner = ForegroundHost {
+            bind_ip,
+            runtime,
+            control_sender,
+            input_worker,
+            input_handle: callback_input,
+            cursor_dispatcher: HostCursorDispatcher::new(),
+            cursor_transport: None,
+            input_topology: None,
+            clipboard: None,
+            active_connection_id: None,
+            display_refresh_mhz,
+            topology,
+            last_topology_scan: Instant::now(),
+            cpu_sampler: SystemCpuSampler::default(),
+            last_stats_report: Instant::now(),
+            last_stats_bytes_total: 0,
+            clipboard_listener: None,
+            clipboard_adapter: WindowsClipboard::new(),
+            clipboard_last_send_attempt_ms: None,
+            capture: WindowsCaptureBackend::new(),
+            capture_running: false,
+            deferred_capture_actions: VecDeque::new(),
+            video_sender: None,
+            active_epoch: None,
+            next_frame_id: 0,
+            video_paused: false,
+            pending_encoder: None,
+            active_encoder: None,
+            encoder_config: None,
+            encoder_software: false,
+            pending_bitrate: None,
+            started_at: Instant::now(),
+            last_tick: Instant::now(),
+        };
+
+        Ok(Self {
+            events: event_rx,
+            server,
+            runner,
+        })
+    }
+
+    fn poll(&mut self) -> Result<(), Box<dyn Error>> {
+        let runner = &mut self.runner;
+        match self.events.recv_timeout(Duration::from_millis(8)) {
+            Ok(event) => handle_adapter_event(event, runner)?,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::other("host control listener exited").into())
+            }
+        }
+        refresh_topology_if_due(runner)?;
         if runner.capture_running {
             match runner.capture.poll_event(CAPTURE_POLL_INTERVAL) {
-                Ok(Some(event)) => handle_capture_event(event, &mut runner)?,
+                Ok(Some(event)) => handle_capture_event(event, runner)?,
                 Ok(None) => {}
                 Err(error) => {
                     eprintln!("capture poll failed: {error}");
@@ -233,34 +323,51 @@ fn run_foreground_host_inner(stop_signal: Option<Receiver<()>>) -> Result<(), Bo
                     runner.cursor_dispatcher.deactivate();
                     let events = lock(&runner.runtime)
                         .on_capture_lost(RecoveryReason::BackendFailure, runner.now_us())?;
-                    handle_runtime_events(events, false, &mut runner)?;
+                    handle_runtime_events(events, false, runner)?;
                 }
             }
         }
-        poll_clipboard(&mut runner);
-        handle_video_worker_flags(&mut runner);
-        send_periodic_stats(&mut runner);
+        poll_clipboard(runner);
+        handle_video_worker_flags(runner);
+        send_periodic_stats(runner);
         if runner.last_tick.elapsed() >= HOST_TICK_INTERVAL {
             runner.last_tick = Instant::now();
             let events = lock(&runner.runtime).tick(runner.now_us())?;
-            handle_runtime_events(events, false, &mut runner)?;
+            handle_runtime_events(events, false, runner)?;
         }
+
+        Ok(())
+    }
+}
+
+impl Generation for RunningHost {
+    fn activate(&mut self) -> Result<Arc<Mutex<HostRuntime>>, Box<dyn Error>> {
+        // Until this point the runtime has no bind address and rejects Hello.
+        lock(&self.runner.runtime).update_tailscale_address(Some(self.runner.bind_ip))?;
+        println!("Foreground host listening on {}", self.server.local_addr());
+        Ok(Arc::clone(&self.runner.runtime))
     }
 
-    server.stop()?;
-    hosting_enabled.store(false, Ordering::Release);
-    local_ipc_worker.stop();
-    runner.input_worker.shutdown();
-    reset_clipboard_session(&mut runner);
-    runner.capture.stop();
-    runner.capture_running = false;
-    close_video_sender(&mut runner);
-    runner.active_encoder = None;
-    runner.active_epoch = None;
-    runner.cursor_dispatcher.deactivate();
-    let _ = lock(&runner.runtime).stop();
-    println!("Foreground host stopped.");
-    Ok(())
+    fn stop(self) -> Result<(), Box<dyn Error>> {
+        let Self {
+            events,
+            mut server,
+            mut runner,
+        } = self;
+        runner.input_handle.deactivate();
+        let _ = lock(&runner.runtime).stop();
+        // A peer may have filled the bounded queue. Disconnect its receiver
+        // before joining callbacks so shutdown cannot wait on a blocked send.
+        drop(events);
+        reset_clipboard_session(&mut runner);
+        runner.input_worker.shutdown();
+        close_video_sender(&mut runner);
+        runner.capture.stop();
+        runner.active_encoder = None;
+        runner.pending_encoder = None;
+        server.stop()?;
+        Ok(())
+    }
 }
 
 struct LocalIpcWorker {
@@ -270,30 +377,19 @@ struct LocalIpcWorker {
 
 impl LocalIpcWorker {
     fn start(
-        runtime: Arc<Mutex<HostRuntime>>,
+        control: HostingControl,
         authorizer: Arc<Mutex<TailscaleAllowlistAuthorizer>>,
-        hosting_enabled: Arc<AtomicBool>,
     ) -> io::Result<Self> {
+        let listener = LocalIpcListener::bind()?;
         let stopping = Arc::new(AtomicBool::new(false));
         let worker_stopping = Arc::clone(&stopping);
         let worker = thread::Builder::new()
             .name("racc-local-ipc".to_owned())
             .spawn(move || {
-                let handler_runtime = Arc::clone(&runtime);
-                let handler_authorizer = Arc::clone(&authorizer);
-                let handler_hosting_enabled = Arc::clone(&hosting_enabled);
-                let make_handler = move || {
-                    WindowsHostIpcHandler::new(
-                        Arc::clone(&handler_runtime),
-                        Arc::clone(&handler_authorizer),
-                        Arc::clone(&handler_hosting_enabled),
-                    )
-                };
-                if let Err(error) = run_local_ipc_server(make_handler, Arc::clone(&worker_stopping))
-                {
-                    if !worker_stopping.load(Ordering::Acquire) {
-                        eprintln!("local host IPC server stopped: {error}");
-                    }
+                let make_handler =
+                    move || WindowsHostIpcHandler::new(control.clone(), Arc::clone(&authorizer));
+                if let Err(error) = listener.run(make_handler, Arc::clone(&worker_stopping)) {
+                    eprintln!("local host IPC server stopped: {error}");
                 }
             })?;
         Ok(Self {

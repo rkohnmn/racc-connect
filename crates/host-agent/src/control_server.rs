@@ -553,7 +553,7 @@ impl<R: HostRuntimeAdapter, A: PeerAuthorizer> Drop for HostControlServer<R, A> 
 
 #[cfg(test)]
 impl<R: HostRuntimeAdapter, A: PeerAuthorizer> HostControlServer<R, A> {
-    fn bind_loopback_for_test(
+    pub(crate) fn bind_loopback_for_test(
         address: SocketAddr,
         settings: ControlSettings,
         runtime: Arc<Mutex<R>>,

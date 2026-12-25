@@ -2,6 +2,7 @@
 //!
 //! All unsafe Windows API calls and handle ownership stay in this module.
 
+pub(crate) mod hosting;
 pub mod local_ipc;
 mod service;
 mod system_metrics;

@@ -4,6 +4,7 @@
 //! remote pipe clients are rejected by the kernel. Message parsing and bounds
 //! are enforced by the platform-neutral core IPC module.
 
+use super::hosting::{HostingControl, HostingState};
 use crate::control_server::TailscaleAllowlistAuthorizer;
 use crate::local_ipc::{serve_local_ipc_connection, LocalIpcHandler};
 use racc_core::ipc::{
@@ -11,7 +12,9 @@ use racc_core::ipc::{
     IpcRequest, IpcRequestHandler, IpcResponse, IpcServerMessage, PeerAction, PendingPeer,
     MAX_IPC_FRAME_BYTES, MAX_IPC_TEXT_BYTES, MAX_PEER_LIST_ENTRIES,
 };
-use racc_core::{HostRuntime, IpcClient};
+#[cfg(test)]
+use racc_core::HostRuntime;
+use racc_core::IpcClient;
 #[cfg(test)]
 use racc_identity::SystemProcessRunner;
 use std::collections::BTreeMap;
@@ -30,34 +33,34 @@ use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSe
 use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_CREATION_DISPOSITION, FILE_FLAGS_AND_ATTRIBUTES,
-    FILE_FLAG_OVERLAPPED, FILE_SHARE_MODE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_MODE, OPEN_EXISTING,
+    PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, WaitNamedPipeW, NAMED_PIPE_MODE,
-    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, WaitNamedPipeW, NAMED_PIPE_MODE, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 /// Live request handler shared by the Windows foreground host helper.
 pub struct WindowsHostIpcHandler {
-    runtime: Arc<Mutex<HostRuntime>>,
+    hosting: HostingControl,
     authorizer: Arc<Mutex<TailscaleAllowlistAuthorizer>>,
-    hosting_enabled: Arc<AtomicBool>,
+
     last_pending: BTreeMap<String, PendingPeer>,
 }
 
 impl WindowsHostIpcHandler {
     /// Creates a client handler backed by shared host and allowlist state.
-    pub fn new(
-        runtime: Arc<Mutex<HostRuntime>>,
+    pub(crate) fn new(
+        hosting: HostingControl,
         authorizer: Arc<Mutex<TailscaleAllowlistAuthorizer>>,
-        hosting_enabled: Arc<AtomicBool>,
     ) -> Self {
         Self {
-            runtime,
+            hosting,
             authorizer,
-            hosting_enabled,
+
             last_pending: BTreeMap::new(),
         }
     }
@@ -77,7 +80,9 @@ impl WindowsHostIpcHandler {
     }
 
     fn finish_runtime_pending(&self, node_id: &str) {
-        let _ = lock(&self.runtime).finish_pending_decision(node_id);
+        if let HostingState::Running(runtime) = self.hosting.snapshot() {
+            let _ = lock(&runtime).finish_pending_decision(node_id);
+        }
     }
 
     fn valid_peer_texts(peers: &[PendingPeer]) -> bool {
@@ -113,24 +118,33 @@ impl IpcRequestHandler for WindowsHostIpcHandler {
     fn handle(&mut self, request: IpcRequest) -> IpcResponse {
         match request {
             IpcRequest::GetStatus => {
-                let status = lock(&self.runtime).status().clone();
-                let helper_state = if !self.hosting_enabled.load(Ordering::Acquire) {
-                    HelperState::Stopped
-                } else {
-                    match status.phase {
-                        racc_core::HostRuntimePhase::WaitingForTailscale => {
-                            HelperState::NeedsAttention
+                let (hosting_enabled, helper_state, connected_viewers) =
+                    match self.hosting.snapshot() {
+                        HostingState::Idle(state) => (false, state, 0),
+                        HostingState::Running(runtime) => {
+                            let runtime = lock(&runtime);
+                            let status = runtime.status();
+                            match status.phase {
+                                racc_core::HostRuntimePhase::WaitingForTailscale => {
+                                    (false, HelperState::NeedsAttention, 0)
+                                }
+                                racc_core::HostRuntimePhase::BindReady
+                                | racc_core::HostRuntimePhase::ViewerConnected => (
+                                    true,
+                                    HelperState::Running,
+                                    u32::from(status.viewer_connected),
+                                ),
+                                racc_core::HostRuntimePhase::Stopped => {
+                                    (false, HelperState::Stopped, 0)
+                                }
+                            }
                         }
-                        racc_core::HostRuntimePhase::BindReady
-                        | racc_core::HostRuntimePhase::ViewerConnected => HelperState::Running,
-                        racc_core::HostRuntimePhase::Stopped => HelperState::Stopped,
-                    }
-                };
+                    };
                 IpcResponse::Status {
                     status: HostStatus {
-                        hosting_enabled: self.hosting_enabled.load(Ordering::Acquire),
+                        hosting_enabled,
                         helper_state,
-                        connected_viewers: u32::from(status.viewer_connected),
+                        connected_viewers,
                         pending_approvals: u32::try_from(self.pending_snapshot().len())
                             .unwrap_or(u32::MAX),
                         screen_recording_granted: None,
@@ -138,7 +152,13 @@ impl IpcRequestHandler for WindowsHostIpcHandler {
                     },
                 }
             }
-            IpcRequest::SetHostingEnabled { .. } => unavailable(),
+            IpcRequest::SetHostingEnabled { enabled } => {
+                if self.hosting.request(enabled) {
+                    IpcResponse::HostingEnabled { enabled }
+                } else {
+                    unavailable()
+                }
+            }
             IpcRequest::ListAllowlist => match self.approved_peers() {
                 Ok(peers) => IpcResponse::Allowlist { peers },
                 Err(response) => response,
@@ -293,61 +313,98 @@ where
     F: Fn() -> H + Send + Sync + 'static,
     H: LocalIpcHandler + Send + 'static,
 {
-    let make_handler = Arc::new(make_handler);
-    let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
-    let mut server_error = None;
+    LocalIpcListener::bind()?.run(make_handler, stopping)
+}
 
-    while !stopping.load(Ordering::Acquire) {
-        reap_finished_workers(&mut workers);
-        if workers.len() >= MAX_LOCAL_IPC_CLIENTS {
-            thread::sleep(Duration::from_millis(10));
-            continue;
-        }
-        let pipe = match create_server_pipe() {
-            Ok(pipe) => pipe,
-            Err(error) => {
-                server_error = Some(error);
-                break;
+/// Reserve the management endpoint before enabling remote hosting. A second
+/// console/helper must not silently share another process's named pipe.
+pub(crate) struct LocalIpcListener {
+    first: OwnedHandle,
+    name: String,
+}
+
+impl LocalIpcListener {
+    pub(crate) fn bind() -> io::Result<Self> {
+        Self::bind_named(LOCAL_IPC_PIPE)
+    }
+
+    fn bind_named(name: &str) -> io::Result<Self> {
+        Ok(Self {
+            first: create_server_pipe(name, true)?,
+            name: name.to_owned(),
+        })
+    }
+
+    pub(crate) fn run<F, H>(self, make_handler: F, stopping: Arc<AtomicBool>) -> io::Result<()>
+    where
+        F: Fn() -> H + Send + Sync + 'static,
+        H: LocalIpcHandler + Send + 'static,
+    {
+        let mut first = Some(self.first);
+        let make_handler = Arc::new(make_handler);
+        let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
+        let mut server_error = None;
+
+        while !stopping.load(Ordering::Acquire) {
+            reap_finished_workers(&mut workers);
+            if workers.len() >= MAX_LOCAL_IPC_CLIENTS {
+                thread::sleep(Duration::from_millis(10));
+                continue;
             }
-        };
-        match connect_server_pipe(pipe.0, &stopping) {
-            Ok(true) => {
-                let worker_stopping = Arc::clone(&stopping);
-                let handler_factory = Arc::clone(&make_handler);
-                match thread::Builder::new()
-                    .name("racc-local-ipc-client".to_owned())
-                    .spawn(move || {
-                        let mut stream = PipeStream::server(pipe, Arc::clone(&worker_stopping));
-                        let mut handler = handler_factory();
-                        let _ =
-                            serve_local_ipc_connection(&mut stream, &mut handler, &worker_stopping);
-                    }) {
-                    Ok(worker) => workers.push(worker),
-                    Err(error) => {
-                        server_error = Some(error);
-                        break;
+            let pipe = match first
+                .take()
+                .map_or_else(|| create_server_pipe(&self.name, false), Ok)
+            {
+                Ok(pipe) => pipe,
+                Err(error) => {
+                    server_error = Some(error);
+                    break;
+                }
+            };
+            match connect_server_pipe(pipe.0, &stopping) {
+                Ok(true) => {
+                    let worker_stopping = Arc::clone(&stopping);
+                    let handler_factory = Arc::clone(&make_handler);
+                    match thread::Builder::new()
+                        .name("racc-local-ipc-client".to_owned())
+                        .spawn(move || {
+                            let mut stream = PipeStream::server(pipe, Arc::clone(&worker_stopping));
+                            let mut handler = handler_factory();
+                            let _ = serve_local_ipc_connection(
+                                &mut stream,
+                                &mut handler,
+                                &worker_stopping,
+                            );
+                        }) {
+                        Ok(worker) => workers.push(worker),
+                        Err(error) => {
+                            server_error = Some(error);
+                            break;
+                        }
                     }
                 }
-            }
-            Ok(false) => break,
-            Err(error) if stopping.load(Ordering::Acquire) => {
-                let _ = error;
-                break;
-            }
-            Err(error) => {
-                server_error = Some(error);
-                break;
+                Ok(false) => break,
+                Err(error) if stopping.load(Ordering::Acquire) => {
+                    let _ = error;
+                    break;
+                }
+                Err(error) => {
+                    server_error = Some(error);
+                    break;
+                }
             }
         }
-    }
 
-    for worker in workers {
-        let _ = worker.join();
-    }
-    if let Some(error) = server_error {
-        Err(error)
-    } else {
-        Ok(())
+        // A failed listener must not sit through an entire existing subscription.
+        stopping.store(true, Ordering::Release);
+        for worker in workers {
+            let _ = worker.join();
+        }
+        if let Some(error) = server_error {
+            Err(error)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -370,7 +427,11 @@ pub fn connect_local_ipc_client() -> io::Result<IpcClient<PipeStream>> {
 
 /// Connects a raw bounded transport, useful when the caller needs custom protocol flow.
 pub fn connect_local_ipc_transport() -> io::Result<PipeStream> {
-    let name = wide_null(LOCAL_IPC_PIPE);
+    connect_transport_named(LOCAL_IPC_PIPE)
+}
+
+fn connect_transport_named(pipe_name: &str) -> io::Result<PipeStream> {
+    let name = wide_null(pipe_name);
     let deadline = Instant::now() + PIPE_TRANSFER_TIMEOUT;
     loop {
         // SAFETY: The pipe path is a static NUL-terminated UTF-16 name. The handle is
@@ -407,8 +468,8 @@ pub fn local_pipe_security_descriptor_sddl() -> &'static str {
     PIPE_SDDL
 }
 
-fn create_server_pipe() -> io::Result<OwnedHandle> {
-    let name = wide_null(LOCAL_IPC_PIPE);
+fn create_server_pipe(pipe_name: &str, first: bool) -> io::Result<OwnedHandle> {
+    let name = wide_null(pipe_name);
     let sddl = wide_null(PIPE_SDDL);
     let mut descriptor = PSECURITY_DESCRIPTOR(ptr::null_mut());
     // SAFETY: The SDDL string is valid and NUL-terminated; the API writes the
@@ -431,7 +492,10 @@ fn create_server_pipe() -> io::Result<OwnedHandle> {
     let mode = NAMED_PIPE_MODE(
         PIPE_TYPE_BYTE.0 | PIPE_READMODE_BYTE.0 | PIPE_WAIT.0 | PIPE_REJECT_REMOTE_CLIENTS.0,
     );
-    let access = FILE_FLAGS_AND_ATTRIBUTES(PIPE_ACCESS_DUPLEX.0 | FILE_FLAG_OVERLAPPED.0);
+    let mut access = FILE_FLAGS_AND_ATTRIBUTES(PIPE_ACCESS_DUPLEX.0 | FILE_FLAG_OVERLAPPED.0);
+    if first {
+        access |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+    }
     // SAFETY: Name and security descriptor live through the call. Each pipe is a
     // byte-stream instance, asynchronous, bounded by protocol framing, and rejects
     // remote clients. The returned handle is immediately owned.
@@ -569,7 +633,8 @@ impl PipeStream {
                             .as_ref()
                             .is_some_and(|stop| stop.load(Ordering::Acquire))
                         {
-                            io::ErrorKind::Interrupted
+                            // read_exact retries Interrupted and would loop during shutdown.
+                            io::ErrorKind::BrokenPipe
                         } else {
                             io::ErrorKind::TimedOut
                         },
@@ -616,14 +681,8 @@ impl Write for PipeStream {
     }
 }
 
-impl Drop for PipeStream {
-    fn drop(&mut self) {
-        // SAFETY: The handle is still live and uniquely owned. DisconnectNamedPipe
-        // is best-effort because client disconnect is expected after each exchange.
-        let _ = unsafe { DisconnectNamedPipe(self.pipe.0) };
-    }
-}
-
+// Every exchange uses its own instance. Closing the handle allows the client
+// to drain a buffered reply. DisconnectNamedPipe would discard unread bytes.
 struct OwnedHandle(HANDLE);
 
 // SAFETY: Windows kernel handles can be used from another thread. This wrapper
@@ -694,16 +753,7 @@ mod tests {
 
     static NEXT_TEST_ROOT: AtomicU64 = AtomicU64::new(0);
 
-    fn make_handler() -> (WindowsHostIpcHandler, std::path::PathBuf) {
-        let root = std::env::temp_dir().join(format!(
-            "racc-host-ipc-handler-{}-{}",
-            std::process::id(),
-            NEXT_TEST_ROOT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let allowlist = Allowlist::open_in_config_root(&root)
-            .unwrap_or_else(|error| panic!("open temporary allowlist: {error}"));
-        let authorizer =
-            TailscaleAllowlistAuthorizer::<SystemProcessRunner>::from_allowlist_for_test(allowlist);
+    fn test_runtime() -> Arc<Mutex<HostRuntime>> {
         let runtime = HostRuntime::new(
             HelloAck {
                 protocol_version: PROTOCOL_VERSION,
@@ -722,18 +772,32 @@ mod tests {
             HostConfig::default(),
         )
         .unwrap_or_else(|error| panic!("create host runtime: {error}"));
-        let runtime = Arc::new(Mutex::new(runtime));
+        Arc::new(Mutex::new(runtime))
+    }
+
+    fn make_handler() -> (WindowsHostIpcHandler, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "racc-host-ipc-handler-{}-{}",
+            std::process::id(),
+            NEXT_TEST_ROOT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let allowlist = Allowlist::open_in_config_root(&root)
+            .unwrap_or_else(|error| panic!("open temporary allowlist: {error}"));
+        let authorizer =
+            TailscaleAllowlistAuthorizer::<SystemProcessRunner>::from_allowlist_for_test(allowlist);
+        let runtime = test_runtime();
         lock(&runtime)
             .update_tailscale_address(Some(IpAddr::from([100, 64, 0, 1])))
             .unwrap_or_else(|error| panic!("set test bind address: {error}"));
         let authorizer = Arc::new(Mutex::new(authorizer));
-        let handler =
-            WindowsHostIpcHandler::new(runtime, authorizer, Arc::new(AtomicBool::new(true)));
+        let (control, _requests) = HostingControl::channel();
+        control.publish(HostingState::Running(runtime));
+        let handler = WindowsHostIpcHandler::new(control, authorizer);
         (handler, root)
     }
 
     #[test]
-    fn real_handler_reports_status_and_rejects_unavailable_host_toggle() {
+    fn real_handler_rejects_toggle_if_owner_is_gone() {
         let (mut handler, root) = make_handler();
         assert!(matches!(
             handler.handle(IpcRequest::GetStatus),
@@ -763,6 +827,137 @@ mod tests {
         ));
         drop(handler);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    struct TestGeneration {
+        server: crate::control_server::HostControlServer<HostRuntime, TailscaleAllowlistAuthorizer>,
+        runtime: Arc<Mutex<HostRuntime>>,
+    }
+
+    impl crate::windows::hosting::Generation for TestGeneration {
+        fn activate(&mut self) -> Result<Arc<Mutex<HostRuntime>>, Box<dyn std::error::Error>> {
+            lock(&self.runtime).update_tailscale_address(Some(IpAddr::from([100, 64, 0, 1])))?;
+            Ok(Arc::clone(&self.runtime))
+        }
+        fn stop(mut self) -> Result<(), Box<dyn std::error::Error>> {
+            let _ = lock(&self.runtime).stop();
+            self.server.stop()?;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn named_pipe_owner_rebinds_loopback_and_rejects_a_busy_port(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::windows::hosting::{HostingOwner, HostingPreference};
+        use std::net::{TcpListener, TcpStream};
+        let (handler, root) = make_handler();
+        struct StopOnExit(Arc<AtomicBool>);
+        impl Drop for StopOnExit {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let name = format!(r"\\.\pipe\racc-test-host-{}", std::process::id());
+        let listener = LocalIpcListener::bind_named(&name)?;
+        assert!(LocalIpcListener::bind_named(&name).is_err());
+        let (control, requests) = HostingControl::channel();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let _guard = StopOnExit(Arc::clone(&stopping));
+        let worker_stop = Arc::clone(&stopping);
+        let worker_control = control.clone();
+        let authorizer = Arc::clone(&handler.authorizer);
+        let worker = thread::spawn(move || {
+            listener.run(
+                move || WindowsHostIpcHandler::new(worker_control.clone(), Arc::clone(&authorizer)),
+                worker_stop,
+            )
+        });
+        let blocker = TcpListener::bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))?;
+        let addr = blocker.local_addr()?;
+        let pref = HostingPreference::new(&root);
+        pref.set(false)?;
+        let mut owner = HostingOwner {
+            control,
+            preference: HostingPreference::new(&root),
+            active: None,
+        };
+        // This fixture never supplies Hello or starts identity, input or capture.
+        let authorizer = handler.authorizer;
+        let worker_done = Arc::clone(&stopping);
+        let owner_thread = thread::spawn(move || {
+            while !worker_done.load(Ordering::Acquire) {
+                let Ok(request) = requests.recv_timeout(Duration::from_millis(50)) else {
+                    continue;
+                };
+                let result = owner.set(request.enabled, Some(request.deadline), || {
+                    let runtime = test_runtime();
+                    let server = crate::control_server::HostControlServer::bind_loopback_for_test(
+                        addr,
+                        racc_net::ControlSettings::default(),
+                        Arc::clone(&runtime),
+                        Arc::clone(&authorizer),
+                        |_| {},
+                    )?;
+                    Ok(TestGeneration { server, runtime })
+                });
+                let _ = request.reply.send(result.is_ok());
+            }
+            owner.shutdown().is_ok()
+        });
+        let call = |request| -> Result<IpcResponse, Box<dyn std::error::Error>> {
+            // Use the same non-overlapped File transport as the desktop app.
+            let transport = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&name)?;
+            let mut client = IpcClient::new(transport);
+            Ok(client.request(request)?)
+        };
+        let toggle = |enabled| call(IpcRequest::SetHostingEnabled { enabled });
+        assert_eq!(toggle(true)?, unavailable());
+        assert!(!pref.enabled()?);
+        assert!(
+            matches!(call(IpcRequest::GetStatus)?,IpcResponse::Status{status} if !status.hosting_enabled && status.helper_state==HelperState::NeedsAttention)
+        );
+        drop(blocker);
+        for _ in 0..2 {
+            assert_eq!(toggle(true)?, IpcResponse::HostingEnabled { enabled: true });
+            assert_eq!(toggle(true)?, IpcResponse::HostingEnabled { enabled: true });
+            assert!(pref.enabled()?);
+            assert!(
+                matches!(call(IpcRequest::GetStatus)?,IpcResponse::Status{status} if status.hosting_enabled)
+            );
+            // A connected socket stalled before Hello must not prevent shutdown.
+            let mut pending = TcpStream::connect_timeout(&addr, Duration::from_secs(1))?;
+            pending.set_read_timeout(Some(Duration::from_secs(1)))?;
+            assert_eq!(
+                toggle(false)?,
+                IpcResponse::HostingEnabled { enabled: false }
+            );
+            assert!(!pref.enabled()?);
+            let read = pending.read(&mut [0; 1]);
+            assert!(
+                matches!(read, Ok(0))
+                    || read.is_err_and(|e| matches!(
+                        e.kind(),
+                        io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+                    ))
+            );
+            assert!(TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_err());
+            assert!(
+                matches!(call(IpcRequest::GetStatus)?,IpcResponse::Status{status} if !status.hosting_enabled && status.helper_state==HelperState::Stopped)
+            );
+            assert!(matches!(
+                call(IpcRequest::ListAllowlist)?,
+                IpcResponse::Allowlist { .. }
+            ));
+        }
+        stopping.store(true, Ordering::Release);
+        assert!(matches!(worker.join(), Ok(Ok(()))));
+        assert!(matches!(owner_thread.join(), Ok(true)));
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
     }
 
     #[test]
