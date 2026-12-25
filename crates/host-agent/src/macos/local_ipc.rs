@@ -4,6 +4,7 @@
 //! in `crates/app/src/macos_host_ipc.rs`; the binary crate cannot be a library
 //! dependency of the app. Keep `HOST_SOCKET_RELATIVE_PATH` identical there.
 
+use super::hosting::Toggle;
 use crate::control_server::TailscaleAllowlistAuthorizer;
 use crate::local_ipc::{serve_local_ipc_connection, LocalIpcHandler};
 use racc_capture::macos::{screen_recording_access, ScreenRecordingAccess};
@@ -22,6 +23,7 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -371,25 +373,32 @@ fn reap_finished_workers(workers: &mut Vec<JoinHandle<()>>) {
     }
 }
 
+/// Status published by the owner after binding or fully stopping a generation.
+#[derive(Default)]
+pub(crate) struct PublishedHost {
+    pub(crate) runtime: Option<Arc<Mutex<HostRuntime>>>,
+    pub(crate) needs_attention: bool,
+}
+
 /// Live IPC request handler for the foreground macOS host.
 pub struct MacHostIpcHandler {
-    runtime: Arc<Mutex<HostRuntime>>,
+    host: Arc<Mutex<PublishedHost>>,
     authorizer: Arc<Mutex<TailscaleAllowlistAuthorizer>>,
-    hosting_enabled: Arc<AtomicBool>,
+    requests: SyncSender<Toggle>,
     last_pending: BTreeMap<String, PendingPeer>,
 }
 
 impl MacHostIpcHandler {
     /// Creates a handler backed by the same runtime and allowlist as host control.
-    pub fn new(
-        runtime: Arc<Mutex<HostRuntime>>,
+    pub(crate) fn new(
+        host: Arc<Mutex<PublishedHost>>,
         authorizer: Arc<Mutex<TailscaleAllowlistAuthorizer>>,
-        hosting_enabled: Arc<AtomicBool>,
+        requests: SyncSender<Toggle>,
     ) -> Self {
         Self {
-            runtime,
+            host,
             authorizer,
-            hosting_enabled,
+            requests,
             last_pending: BTreeMap::new(),
         }
     }
@@ -409,7 +418,9 @@ impl MacHostIpcHandler {
     }
 
     fn finish_runtime_pending(&self, node_id: &str) {
-        let _ = lock(&self.runtime).finish_pending_decision(node_id);
+        if let Some(runtime) = lock(&self.host).runtime.clone() {
+            let _ = lock(&runtime).finish_pending_decision(node_id);
+        }
     }
 
     fn approved_peers(&self) -> Result<Vec<AllowlistEntry>, IpcResponse> {
@@ -431,24 +442,40 @@ impl IpcRequestHandler for MacHostIpcHandler {
     fn handle(&mut self, request: IpcRequest) -> IpcResponse {
         match request {
             IpcRequest::GetStatus => {
-                let host_status = lock(&self.runtime).status().clone();
-                let hosting_enabled = self.hosting_enabled.load(Ordering::Acquire);
-                let helper_state = if !hosting_enabled {
-                    HelperState::Stopped
-                } else {
-                    match host_status.phase {
-                        HostRuntimePhase::WaitingForTailscale => HelperState::NeedsAttention,
-                        HostRuntimePhase::BindReady | HostRuntimePhase::ViewerConnected => {
-                            HelperState::Running
-                        }
-                        HostRuntimePhase::Stopped => HelperState::Stopped,
+                let (hosting_enabled, helper_state, connected_viewers) = {
+                    let host = lock(&self.host);
+                    if let Some(runtime) = &host.runtime {
+                        let runtime = lock(runtime);
+                        let status = runtime.status();
+                        let helper = match status.phase {
+                            HostRuntimePhase::WaitingForTailscale => HelperState::NeedsAttention,
+                            HostRuntimePhase::BindReady | HostRuntimePhase::ViewerConnected => {
+                                HelperState::Running
+                            }
+                            HostRuntimePhase::Stopped => HelperState::Stopped,
+                        };
+                        (
+                            helper == HelperState::Running,
+                            helper,
+                            u32::from(status.viewer_connected),
+                        )
+                    } else {
+                        (
+                            false,
+                            if host.needs_attention {
+                                HelperState::NeedsAttention
+                            } else {
+                                HelperState::Stopped
+                            },
+                            0,
+                        )
                     }
                 };
                 IpcResponse::Status {
                     status: HostStatus {
                         hosting_enabled,
                         helper_state,
-                        connected_viewers: u32::from(host_status.viewer_connected),
+                        connected_viewers,
                         pending_approvals: u32::try_from(self.pending_snapshot().len())
                             .unwrap_or(u32::MAX),
                         screen_recording_granted: Some(matches!(
@@ -459,7 +486,13 @@ impl IpcRequestHandler for MacHostIpcHandler {
                     },
                 }
             }
-            IpcRequest::SetHostingEnabled { .. } => unavailable(),
+            IpcRequest::SetHostingEnabled { enabled } => {
+                if Toggle::request(&self.requests, enabled) {
+                    IpcResponse::HostingEnabled { enabled }
+                } else {
+                    unavailable()
+                }
+            }
             IpcRequest::ListAllowlist => match self.approved_peers() {
                 Ok(peers) => IpcResponse::Allowlist { peers },
                 Err(response) => response,
@@ -661,8 +694,12 @@ mod handler_tests {
             .update_tailscale_address(Some(IpAddr::from([100, 64, 0, 1])))
             .unwrap_or_else(|error| panic!("set test bind address: {error}"));
         let runtime = Arc::new(Mutex::new(runtime));
-        let hosting_enabled = Arc::new(AtomicBool::new(true));
-        let handler = MacHostIpcHandler::new(runtime, Arc::clone(&authorizer), hosting_enabled);
+        let host = Arc::new(Mutex::new(PublishedHost {
+            runtime: Some(runtime),
+            needs_attention: false,
+        }));
+        let (requests, _) = std::sync::mpsc::sync_channel(1);
+        let handler = MacHostIpcHandler::new(host, Arc::clone(&authorizer), requests);
         (handler, authorizer, root)
     }
 
@@ -706,6 +743,41 @@ mod handler_tests {
             }
         ));
         drop(handler);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn toggle_replies_only_after_the_owner_publishes_stopped_state() {
+        let (mut handler, _authorizer, root) = make_handler();
+        let (requests, commands) = std::sync::mpsc::sync_channel::<Toggle>(1);
+        handler.requests = requests;
+        let host = Arc::clone(&handler.host);
+        let owner = thread::spawn(move || {
+            let command = commands.recv().expect("owner command");
+            assert!(!command.enabled);
+            lock(&host).runtime = None;
+            command.finish(true);
+        });
+        assert_eq!(
+            handler.handle(IpcRequest::SetHostingEnabled { enabled: false }),
+            IpcResponse::HostingEnabled { enabled: false }
+        );
+        owner.join().expect("owner shutdown");
+        assert!(matches!(
+            handler.handle(IpcRequest::GetStatus),
+            IpcResponse::Status {
+                status: HostStatus {
+                    hosting_enabled: false,
+                    helper_state: HelperState::Stopped,
+                    connected_viewers: 0,
+                    ..
+                }
+            }
+        ));
+        assert!(matches!(
+            handler.handle(IpcRequest::ListAllowlist),
+            IpcResponse::Allowlist { .. }
+        ));
         let _ = fs::remove_dir_all(root);
     }
 

@@ -8,7 +8,10 @@ use crate::cursor_sender::{CursorNetworkTransport, CursorTransport};
 use crate::input_worker::{
     route_runtime_input_action, HostInputHandle, HostInputSession, HostInputWorker,
 };
-use crate::macos::local_ipc::{default_app_data_directory, MacHostIpcHandler, MacLocalIpcServer};
+use crate::macos::hosting::{Generation, Owner, Toggle};
+use crate::macos::local_ipc::{
+    default_app_data_directory, MacHostIpcHandler, MacLocalIpcServer, PublishedHost,
+};
 use crate::macos_bounded_log::BoundedMacHostLog;
 use crate::macos_host_policy::{
     hidden_cursor_update, measured_bitrate_kbps, stream_dimensions, MAC_HOST_DEFAULT_MAX_HEIGHT,
@@ -44,7 +47,7 @@ use std::collections::{HashMap, VecDeque};
 use std::error::Error;
 use std::io::{self, BufRead};
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -62,15 +65,136 @@ const STREAM_BPS_1080: u32 = 7_000_000;
 
 /// Starts the Mac host in the current logged-in GUI session. No launchd state is modified.
 pub fn run_foreground_host() -> Result<(), Box<dyn Error>> {
+    let root = config_root()?;
+    let log = BoundedMacHostLog::open(root.join("logs"))?;
+    log.record("Mac host startup requested")?;
+    let authorizer = Arc::new(Mutex::new(TailscaleAllowlistAuthorizer::open_config_root(
+        &root,
+    )?));
+    let ipc = MacLocalIpcServer::bind_default()?;
+    println!(
+        "Management socket: {}. Lifecycle log: {}",
+        ipc.socket_path().display(),
+        log.path().display()
+    );
+    let published = Arc::new(Mutex::new(PublishedHost::default()));
+    let (requests, commands) = mpsc::sync_channel(1);
+    let mut management = MacLocalIpcWorker::start(
+        ipc,
+        Arc::clone(&published),
+        Arc::clone(&authorizer),
+        requests,
+    )?;
+    let console = start_console_command_reader();
+    let mut owner = Owner::<MacGeneration>::new(root.clone());
+    let start = || start_generation(&root, &log, Arc::clone(&authorizer));
+    let mut retry = match owner.startup_enabled() {
+        Ok(true) => Some(Instant::now()),
+        Ok(false) => None,
+        Err(error) => {
+            lock(&published).needs_attention = true;
+            eprintln!("Cannot read hosting preference: {error}");
+            None
+        }
+    };
+    loop {
+        if management
+            .thread
+            .as_ref()
+            .is_some_and(JoinHandle::is_finished)
+        {
+            return Err(io::Error::other("local management listener stopped").into());
+        }
+        match console.try_recv() {
+            Ok(ConsoleCommand::Stop) => break,
+            Ok(ConsoleCommand::Approve(peer_key)) => {
+                let result = lock(&authorizer).approve_pending(&peer_key, unix_seconds());
+                match result {
+                    Ok(()) => {
+                        if let Some(generation) = owner.active() {
+                            let _ =
+                                lock(&generation.runner.runtime).finish_pending_decision(&peer_key);
+                        }
+                        println!("Approved peer. Reconnect to open a session.");
+                    }
+                    Err(error) => eprintln!("could not approve peer: {error}"),
+                }
+            }
+            // LaunchAgents have no interactive stdin.
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => {}
+        }
+        let command = commands.try_recv().ok();
+        if command.as_ref().is_some_and(Toggle::expired) {
+            continue;
+        }
+        if command.is_some() || retry.is_some_and(|deadline| Instant::now() >= deadline) {
+            let enabled = command.as_ref().is_none_or(|request| request.enabled);
+            let result = owner.set(enabled, start);
+            *lock(&published) = PublishedHost {
+                runtime: owner.active().map(|g| Arc::clone(&g.runner.runtime)),
+                needs_attention: result.is_err(),
+            };
+            // Only auto-retry an existing startup preference. An explicit failed
+            // enable from the app must never silently bind later.
+            retry = if result.is_err() && command.is_none() {
+                Some(Instant::now() + Duration::from_secs(15))
+            } else {
+                None
+            };
+            if let Some(request) = command {
+                request.finish(result.is_ok());
+            }
+            if let Err(error) = result {
+                let _ = log.record("Mac hosting transition failed");
+                eprintln!("Hosting transition failed: {error}");
+            } else {
+                let _ = log.record(if enabled {
+                    "Mac host listener started"
+                } else {
+                    "Mac host listener stopped"
+                });
+            }
+        }
+        if let Some(generation) = owner.active() {
+            if let Err(error) = generation.poll() {
+                eprintln!("Mac hosting stopped after a runtime error: {error}");
+                let _ = log.record("Mac hosting stopped after a runtime error");
+                let _ = owner.stop();
+                *lock(&published) = PublishedHost {
+                    runtime: None,
+                    needs_attention: true,
+                };
+                retry = Some(Instant::now() + Duration::from_secs(15));
+            }
+        } else {
+            thread::sleep(HOST_TICK_INTERVAL);
+        }
+    }
+    drop(commands);
+    owner.stop()?;
+    management.stop();
+    log.record("Mac host stopped")?;
+    Ok(())
+}
+
+/// All remote resources are rebuilt together, including callback channels.
+struct MacGeneration {
+    server: HostControlServer<HostRuntime, TailscaleAllowlistAuthorizer>,
+    events: Receiver<HostAdapterEvent>,
+    runner: MacHost,
+}
+
+fn start_generation(
+    config_root: &Path,
+    host_log: &BoundedMacHostLog,
+    authorizer: Arc<Mutex<TailscaleAllowlistAuthorizer>>,
+) -> Result<MacGeneration, Box<dyn Error>> {
     let tailscale = TailscaleClient::system();
     let node = tailscale
         .self_node()?
         .filter(|node| node.online)
         .ok_or_else(|| io::Error::other("Tailscale reports no online local node"))?;
     let bind_ip = tailscale.self_bind_addr()?;
-    let config_root = config_root()?;
-    let host_log = BoundedMacHostLog::open(config_root.join("logs"))?;
-    host_log.record("Mac host startup requested")?;
     let displays = enumerate_displays()?;
     if displays.is_empty() {
         return Err(io::Error::other("macOS reported no active displays").into());
@@ -135,15 +259,9 @@ pub fn run_foreground_host() -> Result<(), Box<dyn Error>> {
 
     let input_injector = MacQuartzInputInjector::new(input_maps);
     let input_worker = HostInputWorker::new(input_injector.clone())?;
-    let callback_input = input_worker.handle();
-    let event_input = callback_input.clone();
-    let (event_tx, event_rx) = mpsc::sync_channel(EVENT_QUEUE_CAPACITY);
-    let callback_tx = event_tx.clone();
-    let authorizer = Arc::new(Mutex::new(TailscaleAllowlistAuthorizer::open_config_root(
-        &config_root,
-    )?));
-    let hosting_enabled = Arc::new(AtomicBool::new(true));
-    let mut server = HostControlServer::bind(
+    let event_input = input_worker.handle();
+    let (callback_tx, event_rx) = mpsc::sync_channel(EVENT_QUEUE_CAPACITY);
+    let server = HostControlServer::bind(
         SocketAddr::new(bind_ip, CONTROL_PORT),
         ControlSettings::default(),
         Arc::clone(&runtime),
@@ -165,84 +283,86 @@ pub fn run_foreground_host() -> Result<(), Box<dyn Error>> {
         },
     )?;
     let control_sender = server.control_sender();
-    let ipc_server = MacLocalIpcServer::bind_default()?;
-    let mut local_ipc_worker = MacLocalIpcWorker::start(
-        ipc_server,
-        Arc::clone(&runtime),
-        Arc::clone(&authorizer),
-        Arc::clone(&hosting_enabled),
-    )?;
-    let command_rx = start_console_command_reader();
-    let mut runner = MacHost::new(
+    let runner = MacHost::new(
         bind_ip,
         runtime,
         control_sender,
         input_worker,
-        callback_input,
         input_injector,
         topology,
         display_map,
     );
 
-    host_log.record("Mac host listener started")?;
     println!(
         "Mac host listening on {}. Allowlist: {}",
         server.local_addr(),
-        allowlist_path(&config_root).display()
+        allowlist_path(config_root).display()
     );
     println!("Hosting runs only in this logged-in user session. Type `approve <node-id>` to approve a peer, or `stop` to stop the host.");
     println!("Mac streaming is capped at 720p30 until the 2015 Intel Mac completes the sustained higher-tier test. The cursor is included in captured video; separate cursor metadata is disabled to avoid drawing it twice.");
 
-    loop {
-        match command_rx.try_recv() {
-            Ok(ConsoleCommand::Stop) => break,
-            Ok(ConsoleCommand::Approve(peer_key)) => {
-                match server.approve_peer(&peer_key, unix_seconds()) {
-                    Ok(()) => println!(
-                    "Approved {peer_key}. The peer must reconnect before it can open a session."
-                ),
-                    Err(error) => eprintln!("could not approve peer: {error}"),
-                }
-            }
-            // LaunchAgents have no interactive stdin. EOF closes only this optional
-            // console-command channel; the supervised host remains alive until stopped.
-            Err(TryRecvError::Empty | TryRecvError::Disconnected) => {}
-        }
-        match event_rx.recv_timeout(Duration::from_millis(8)) {
-            Ok(event) => handle_adapter_event(event, &mut runner)?,
+    Ok(MacGeneration {
+        server,
+        events: event_rx,
+        runner,
+    })
+}
+
+impl MacGeneration {
+    fn poll(&mut self) -> Result<(), Box<dyn Error>> {
+        let runner = &mut self.runner;
+        match self.events.recv_timeout(Duration::from_millis(8)) {
+            Ok(event) => handle_adapter_event(event, runner)?,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::other("Mac control listener ended").into())
+            }
         }
         if runner.capture_running {
             if let Some(event) = runner.capture.poll_event(CAPTURE_POLL_INTERVAL) {
-                handle_capture_event(event, &mut runner)?;
+                handle_capture_event(event, runner)?;
             }
         }
-        refresh_topology_if_due(&mut runner)?;
-        handle_sender_keyframe_requests(&mut runner);
-        poll_host_clipboard(&mut runner);
-        send_periodic_stats(&mut runner);
+        refresh_topology_if_due(runner)?;
+        handle_sender_keyframe_requests(runner);
+        poll_host_clipboard(runner);
+        send_periodic_stats(runner);
         if runner.last_tick.elapsed() >= HOST_TICK_INTERVAL {
             runner.last_tick = Instant::now();
             let events = lock(&runner.runtime).tick(runner.now_us())?;
-            handle_runtime_events(events, false, &mut runner)?;
+            handle_runtime_events(events, false, runner)?;
         }
+        Ok(())
     }
-    host_log.record("Mac host listener stopped")?;
-    local_ipc_worker.stop();
-    server.stop()?;
-    reset_macos_clipboard(&mut runner);
-    runner.input_worker.shutdown();
-    runner.capture.stop();
-    runner.capture_running = false;
-    close_video_sender(&mut runner);
-    runner.encoder = None;
-    runner.active_epoch = None;
-    let events = lock(&runner.runtime).stop();
-    handle_runtime_events(events, false, &mut runner)?;
-    println!("Mac host stopped.");
-    Ok(())
 }
+
+impl Generation for MacGeneration {
+    fn stop(&mut self) -> Result<(), Box<dyn Error>> {
+        let runner = &mut self.runner;
+        // Quiesce injection and publishing before waiting for connection workers.
+        runner.input_handle.deactivate();
+        runner.input_worker.shutdown();
+        reset_macos_clipboard(runner);
+        runner.active_connection_id = None;
+        runner.active_epoch = None;
+        runner.video_paused = true;
+        runner.cursor_transport = None;
+        let sender_result = runner
+            .video_sender
+            .take()
+            .map(|mut sender| sender.close())
+            .transpose();
+        runner.capture.stop();
+        runner.capture_running = false;
+        runner.encoder = None;
+        runner.deferred_capture_actions.clear();
+        let _ = lock(&runner.runtime).stop();
+        self.server.stop()?;
+        sender_result?;
+        Ok(())
+    }
+}
+
 struct MacLocalIpcWorker {
     stopping: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -251,9 +371,9 @@ struct MacLocalIpcWorker {
 impl MacLocalIpcWorker {
     fn start(
         server: MacLocalIpcServer,
-        runtime: Arc<Mutex<HostRuntime>>,
+        host: Arc<Mutex<PublishedHost>>,
         authorizer: Arc<Mutex<TailscaleAllowlistAuthorizer>>,
-        hosting_enabled: Arc<AtomicBool>,
+        requests: mpsc::SyncSender<Toggle>,
     ) -> io::Result<Self> {
         let stopping = Arc::new(AtomicBool::new(false));
         let worker_stopping = Arc::clone(&stopping);
@@ -262,9 +382,9 @@ impl MacLocalIpcWorker {
             .spawn(move || {
                 let result = server.serve_until(Arc::clone(&worker_stopping), move || {
                     MacHostIpcHandler::new(
-                        Arc::clone(&runtime),
+                        Arc::clone(&host),
                         Arc::clone(&authorizer),
-                        Arc::clone(&hosting_enabled),
+                        requests.clone(),
                     )
                 });
                 if let Err(error) = result {
@@ -336,7 +456,6 @@ impl MacHost {
         runtime: Arc<Mutex<HostRuntime>>,
         control_sender: ControlSendHandle,
         input_worker: HostInputWorker<MacQuartzInputInjector>,
-        input_handle: HostInputHandle,
         input_injector: MacQuartzInputInjector,
         topology: Topology,
         display_map: HashMap<DisplayId, MacDisplay>,
@@ -345,8 +464,8 @@ impl MacHost {
             bind_ip,
             runtime,
             control_sender,
+            input_handle: input_worker.handle(),
             input_worker,
-            input_handle,
             input_injector,
             input_topology: Some(topology.clone()),
             topology,
@@ -472,6 +591,7 @@ fn handle_adapter_event(
             runner.cursor_transport = match CursorNetworkTransport::bind(
                 runner.bind_ip,
                 target,
+                #[cfg(test)]
                 runner.control_sender.clone(),
             ) {
                 Ok(transport) => Some(transport),
@@ -629,7 +749,7 @@ fn handle_host_clipboard_control(
         if runner
             .clipboard
             .as_ref()
-            .map_or(true, |bridge| bridge.connection_id() != connection_id)
+            .is_none_or(|bridge| bridge.connection_id() != connection_id)
         {
             runner.clipboard = Some(HostClipboardBridge::new(connection_id));
         }
@@ -805,7 +925,7 @@ fn reset_clipboard_if_session_ended(event: &HostRuntimeEvent, runner: &mut MacHo
         && runner
             .clipboard
             .as_ref()
-            .is_some_and(|bridge| connection_id.map_or(true, |id| bridge.connection_id() == id))
+            .is_some_and(|bridge| connection_id.is_none_or(|id| bridge.connection_id() == id))
     {
         reset_macos_clipboard(runner);
     }

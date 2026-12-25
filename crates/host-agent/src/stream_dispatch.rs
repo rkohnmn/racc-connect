@@ -201,6 +201,24 @@ mod tests {
     }
 
     #[test]
+    fn encoder_failure_preserves_the_error_and_frame_id() {
+        struct FailedEncoder;
+        impl FrameEncoder for FailedEncoder {
+            fn encode_frame(&mut self, _: &GpuFrame) -> Result<Option<EncodedPacket>, EncodeError> {
+                Err(EncodeError::InvalidBitstream("bad frame".into()))
+            }
+        }
+        let mut id = 42;
+        let result = dispatch_frame(&mut FailedEncoder, &captured_frame(1), 7, &mut id, |_| {
+            Err::<(), _>("must not dispatch invalid data")
+        });
+        assert!(
+            matches!(result, Err(DispatchError::Encode(EncodeError::InvalidBitstream(detail))) if detail == "bad frame")
+        );
+        assert_eq!(id, 42);
+    }
+
+    #[test]
     fn no_encoded_output_does_not_consume_a_frame_id_or_dispatch() {
         struct DelayedEncoder;
         impl FrameEncoder for DelayedEncoder {
