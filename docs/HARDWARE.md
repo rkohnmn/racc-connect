@@ -138,9 +138,11 @@ The macOS capture, input, VideoToolbox encode/decode, foreground host, app viewe
 
 ## M4b — Fake UI visual review
 
-The owner reports that the current UI is weak and cannot inspect screens now. The app is being improved from the supplied structural reference and AGENTS.md style tokens; this review is recorded in `blocked.md` and does not halt coding per the owner's instruction.
+Run `cargo run -p racc-app -- --fake --telemetry-expanded` on each target before testing with live peers.
 
-
+- [ ] [HUMAN-PENDING] At 100%, 125% and 150% scaling, drag the title bar across monitors, double-click to maximize and restore, resize each edge and corner, and check that controls stay reachable. Reopen and check saved bounds.
+- [ ] [HUMAN-PENDING] Minimize and restore, close to tray and reopen. With a live host, confirm decoding pauses while hidden, capture releases, and playback resumes with a keyframe. Check the Mac traffic lights, title alignment and fullscreen transitions.
+- [ ] [HUMAN-PENDING] Inspect Stream, Network, Host and Events at full and minimum size. Compare 15, 30 and 60 second windows, hover samples and confirm history clears on disconnect and peer change. Check focus traversal, text contrast and screen-reader output.
 - [ ] [HUMAN-PENDING] Launch cargo run -p racc-app -- --fake; confirm the four regions, fake devices/displays, synthetic stream, and telemetry/events are visible. Check the new header monitor selector and the compact local controls when the device sidebar is collapsed.
 - [ ] [HUMAN-PENDING] Review the dark palette, spacing, text sizes, and selected/hover/pressed states against AGENTS.md section 5.2; report concrete changes desired.
 - [ ] [HUMAN-PENDING] Collapse and expand both sidebars; resize the window and drag it between displays. Check that the workspace remains usable and the video stays letterboxed.

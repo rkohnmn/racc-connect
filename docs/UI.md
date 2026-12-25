@@ -2,6 +2,8 @@
 
 This document describes the native desktop shell in crates/app, its metadata boundary with racc-core, and current verification limits. The implementation uses iced 0.14.0 with its native wgpu renderer. The app has both a deterministic fake-data mode and a discovery-first live viewer path; the live path is source-integrated but still needs cross-machine hardware verification.
 
+[View the Windows demo at 1280 × 800](ui-session-demo.png)
+
 ## Layout and interaction
 
 The app has four regions:
@@ -13,7 +15,15 @@ The app has four regions:
 | Session workspace | Flexible, at least 360 px | Strong session header and status, display strip, framed letterboxed wgpu surface, and a persistent compact control dock |
 | Telemetry sidebar | 300 px open / 48 px collapsed | Session and host stats, recent event log, and collapse control |
 
-The window starts at 1440 × 900 logical pixels, with a 1050 × 640 minimum. Region sizing and letterbox geometry are pure functions in crates/app/src/design.rs. Its tokens module defines the 72/264/300 px region widths, 48 px collapsed sidebars, and 40 px device tiles, 360 px minimum workspace, 1050 × 640 minimum window, 4/8/12/16 px spacing, 6/8/10 px corner radii, 1 px borders, 2 px focus rings, 14 px body text, 12 px metadata and section labels, 20 px metric values, and 22 px workspace titles. It also centralizes the dark rail, secondary sidebar, main panel, raised card, selected row, primary/muted text, blue-purple accent, online/offline, and border colors. Device and telemetry sidebars can be collapsed and use custom scrollbar colors. Home lists known fake devices; its Connect buttons issue the dedicated Connect command. Settings provides hosting, allowlist, and default-quality controls. The local panel presents independent keyboard and pointer capture controls, a hosting/viewer status chip, a visibly disabled audio placeholder, and settings. When the device sidebar is collapsed, compact original glyph buttons retain tooltips. Audio remains a disabled “not supported” placeholder.
+The default window is 1280 × 800 logical pixels with a 1050 × 640 minimum. The restored size depends on the saved geometry and available work area. Layout tokens live in `crates/app/src/design.rs`. The sidebars collapse independently, and the session toolbar adapts to the remaining space. Home lists computers and connection readiness. Settings includes host access, default quality and local preferences. Keyboard and pointer capture have independent controls. Audio stays disabled.
+
+### Window controls
+
+The 32 px title bar shares the device rail background. On Windows, drag the caption to move the window or double-click it to toggle maximization. The three buttons minimize, maximize or restore, and hide to the tray. If tray initialization fails, hiding minimizes to the taskbar. Resize from the edges and corners. Fullscreen hides the caption and sidebars. On macOS the transparent title bar preserves the system window controls.
+
+### Performance history
+
+Open Performance and choose Stream, Network, Host or Events. The plots cover frame rate, receive and upload rates, round trip, smoothed RTT, jitter, packet and frame loss, host CPU and app CPU. Choose a 15, 30 or 60 second window and hover to inspect a sample. Each chart includes units, a scale and summary statistics. Missing samples break the line. The app retains at most 241 snapshots from the last minute at approximately four samples per second. Disconnecting or changing peers clears history. The charts contain metadata only.
 
 Action buttons use quiet unselected rows, visible hover and pressed fills, accent borders for selected items, and a focus ring. The device rail uses name initials and online dots rather than branded artwork. Offline or non-host-capable devices cannot be selected for streaming. Other overlays cover connecting, switching, paused, reconnecting, approval, and error states.
 
@@ -30,7 +40,7 @@ Action buttons use quiet unselected rows, visible hover and pressed fills, accen
 | Session quality | Sets the active session preference; the fake host can clamp it to the display and platform tier. |
 | Settings default quality | Sets the preference used when selecting a future peer. |
 | Sidebar controls | Collapse or expand the device or telemetry sidebar. |
-| Fullscreen and Hide | Toggle fullscreen or send SetVisible(false) and minimize the window. Escape releases both capture states. |
+| Fullscreen and Hide | Fullscreen expands the session. Close hides to the tray and pauses the viewer. Escape releases both capture states. |
 | Audio | Disabled; tooltip reads “not supported.” |
 
 The keyboard map currently implemented is:
@@ -48,7 +58,7 @@ The custom focus wrapper adds focus traversal, activation, and a visible accent 
 
 crates/app/src/view_model.rs is the toolkit-independent reducer. ViewModel::reduce_action changes local UI state and returns racc_core::UiCommands; ViewModel::apply_event applies metadata CoreEvents from the core. Widgets render the resulting state and translate interactions into UserActions. The app polls events and a CoreSnapshot on its 250 ms telemetry timer.
 
-CoreHandle, UiCommand, CoreEvent, and CoreSnapshot carry commands and metadata only. The core crate contains no iced types. Video pixels and frame metadata do not travel through the UI event bus: the renderer reads the latest frame directly from the separate FrameSource handoff. A producer publishes through FrameSink, replacing stale frames instead of growing a queue. Fake mode draws a renderer-generated pattern in iced's native wgpu context. The live viewer publishes bounded NV12 planes through the same separate handoff; the shader uploads Y and UV planes to persistent textures and converts limited-range BT.709 to RGB. Live color and hardware pacing have not been visually verified.
+CoreHandle, UiCommand, CoreEvent, and CoreSnapshot carry commands and metadata only. The core crate contains no iced types. Video pixels and frame metadata do not travel through the UI event bus: the renderer reads the latest frame directly from the separate FrameSource handoff. A producer publishes through FrameSink, replacing stale frames instead of growing a queue. Fake mode draws a synthetic landscape in iced's native wgpu context. The live viewer publishes bounded NV12 planes through the same separate handoff; the shader uploads Y and UV planes to persistent textures and converts limited-range BT.709 to RGB. Live color and hardware pacing have not been visually verified.
 
 The four shell regions use iced's `lazy` widget with independent cache keys. A telemetry-only change rebuilds the telemetry sidebar content; the device rail and device sidebar keys remain stable. The workspace key includes the live RTT shown in its subtitle, so a changed RTT rebuilds that region. A unit test verifies these dependency boundaries. Iced still calls the root view, lays out the window, and redraws the full window after an update; this cache avoids rebuilding and diffing every child subtree, not full-window rendering work.
 
@@ -56,7 +66,7 @@ The four shell regions use iced's `lazy` widget with independent cache keys. A t
 
 Normal launch uses the discovery-first live viewer path. Run with --fake to use the deterministic racc-testkit::FakeCore scenario. It contains three peers: an online Windows host with three displays, an offline Windows peer, and an online Mac peer that is initially not host-capable. The fake Mac peer can produce the authorization prompt and becomes host-capable after approval.
 
-The active Windows display starts with an animated 30 fps pattern. Its metadata changes with the displayed monitor and quality selection. Fake telemetry varies over time and retains scripted display-switch, decoder-reset, quality-adjustment, and packet-loss events. Display switching holds the prior frame for 150 ms, then keeps it until the matching StreamReset and DecoderReady events are polled; the fake source publishes the replacement frame at that point. The UI processes those metadata events together before rendering its next frame. The seed is fixed in the app; FakeCore also supports explicit seeds for deterministic tests.
+The fake Windows host starts with a synthetic landscape rendered by the native shader at a target of 30 fps. The demo varies telemetry over time and includes scripted events. A simulated switch holds the previous frame for 150 ms and waits for matching reset and decoder readiness before replacement.
 
 ## Running and measurement controls
 
@@ -105,4 +115,4 @@ The session page leads with a named remote session and live state, keeps display
 
 The token palette now has a deliberate depth order: graphite rail, dark workspace, lighter device/telemetry sidebars, raised surfaces, cards, hover fill, and a separate selected fill. The blue-purple accent has distinct foreground and active-fill roles so section labels, focus indicators, and pressed buttons stay legible. Nested panel borders are quieter so surface fills establish hierarchy without outlining every card equally. Status colors remain separate for ready, offline, and destructive actions. A design-token test verifies at least 7:1 contrast for primary, muted, and accent text across the main/sidebar/surface/card backgrounds and 4.5:1 for active and destructive button fills.
 
-Session badges derive from connection and stream metadata; the subtitle reports RTT as unavailable when no measurement exists. The owner cannot inspect screens now, so visual sign-off remains HUMAN-PENDING in `blocked.md` and the checklist in `docs/HARDWARE.md`.
+Session badges derive from connection and stream metadata; the subtitle reports RTT as unavailable when no measurement exists. Owner review remains pending in [the hardware checklist](HARDWARE.md#m4b--fake-ui-visual-review).

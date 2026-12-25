@@ -48,7 +48,11 @@ Release packaging and checksums are described in [docs/PACKAGING.md](docs/PACKAG
 
 ## UI preview
 
-A non-private screenshot of the current native window has not been captured into the repository. The owner cannot inspect screens during this work, so visual review remains HUMAN-PENDING; see [docs/UI.md](docs/UI.md). The dark UI has been restyled with original design tokens and branding. Do not substitute the M4a synthetic video test window for a current product screenshot.
+![Windows demo showing the integrated caption, three displays, native video and performance history](docs/ui-session-demo.png)
+
+Run `cargo run -p racc-app -- --fake --telemetry-expanded` to explore the interface with synthetic devices and video. Choose a display on the left. In Performance, switch between Stream, Network, Host and Events. Hover over a graph to see a sample or change the history window to 15, 30 or 60 seconds.
+
+The Windows title bar supports dragging and double-clicking to maximize or restore. Close hides the viewer to the tray. See [UI behavior](docs/UI.md) and the [manual review checklist](docs/HARDWARE.md#m4b--fake-ui-visual-review).
 
 ## Project documents
 
