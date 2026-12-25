@@ -2,7 +2,7 @@
 
 **Document purpose:** the complete statement of what this project is, what it includes, what it explicitly excludes, and how success is judged. It is the product-level companion to `AGENTS.md` (which instructs coding agents) and `docs/PROTOCOL.md` (which will hold the wire spec).
 
-**Status:** planning complete, implementation not started.
+**Status:** Private release candidate. Native hardware and deployment acceptance are pending.
 **Owner:** the project author (sole developer and sole user in the initial release).
 
 ---

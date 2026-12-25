@@ -4,7 +4,7 @@ Racc Connect is a native Rust desktop project for viewing and controlling displa
 
 ## Status
 
-This is **not a first-release-ready product**. Portable tests cover protocol and state-machine behavior, and M4a's 60-second iced prototype was watched by the owner with no visible stutter. The app has a discovery-first live viewer mode and a separate `--fake` mode. Discovery, viewer networking, decoder and wgpu presentation are connected in source, but no real host-to-viewer session has been verified. Windows service/helper and app-to-host IPC source are present but unverified at runtime; Mac runtime and installer runs remain open. See [progress](docs/PROGRESS.md), [hardware checks](docs/HARDWARE.md), and [blocked work](blocked.md).
+**Private release candidate for three computers.** Start with the [deployment and acceptance guide](docs/PRIVATE_RELEASE.md). Settings and the tray control the local agent on both platforms. The agent must be installed and running. New profiles attempt hosting automatically, and disabling persists for the current user. Real hardware, service installation, remote sessions and the native Intel Mac build require owner verification.
 
 ## What is implemented or being verified
 
@@ -21,7 +21,7 @@ This is **not a first-release-ready product**. Portable tests cover protocol and
 - Networking is limited to Tailscale. There are no public relays, STUN/TURN/ICE, port forwarding, user accounts or passwords.
 - H.264 only is required. Resolution is limited to 480p30–1080p30; frame rate is fixed at 30 fps.
 - Audio and HDR are not supported. Clipboard scope is text only.
-- Windows secure desktop, UAC and service/session behavior has not passed owner testing. Windows.Graphics.Capture fallback cannot see secure desktop.
+- Windows uses DXGI first and an interactive Windows Graphics Capture fallback on unsupported outputs. Lock screens, Winlogon and secure UAC prompts are unavailable. Use local controls for elevation.
 - Mac hosting defaults to 720p30 until the 2015 machine passes sustained quality, permission and thermal checks. Settings now shows separate Screen Recording and Accessibility status with explicit System Settings buttons; Monterey behavior remains unverified.
 
 ## Build and check
@@ -70,4 +70,4 @@ The Windows title bar supports dragging and double-clicking to maximize or resto
 
 ## License
 
-The project license is undecided. No `LICENSE` file is present, and no reuse license is granted by this repository. See [docs/LICENSE_OPTIONS.md](docs/LICENSE_OPTIONS.md). This project status is informational, not legal advice.
+The owner chose private use on the three designated machines. No public project license is granted. See [third-party notices](THIRD_PARTY_LICENSES.md).

@@ -15,7 +15,8 @@ except ImportError:
 
 ROOT = Path(__file__).resolve().parents[1]
 DOCS = ["README.md", "CHANGELOG.md", "THIRD_PARTY_LICENSES.md", "docs/USER_GUIDE.md",
-        "docs/PACKAGING.md", "docs/ASSETS.md", "docs/LICENSE_OPTIONS.md", "docs/ui-session-demo.png"]
+        "docs/PACKAGING.md", "docs/PRIVATE_RELEASE.md", "docs/HARDWARE.md",
+        "docs/RELEASE_WINDOWS.md", "docs/RELEASE_MAC.md", "docs/ASSETS.md", "docs/LICENSE_OPTIONS.md", "docs/ui-session-demo.png"]
 WINDOWS_SCRIPTS = ["scripts/install-service.ps1", "scripts/uninstall-service.ps1",
                    "scripts/firewall-rules.ps1", "scripts/firewall-rules-remove.ps1",
                    "scripts/set-app-autostart.ps1", "scripts/remove-app-autostart.ps1"]

@@ -3,7 +3,7 @@
 Record unresolved product, architecture, environment, or instruction questions here. Resolve them with the project author before making assumptions that affect implementation.
 
 1. [RESOLVED] The project name is Racc Connect.
-2. Which project license should apply? No license has been chosen.
+2. [RESOLVED] Private use on three machines. No public project license selected.
 3. Which Tailscale LocalAPI access method must the identity crate use on each supported platform and installation flavor?
 4. [RESOLVED — M4a] Iced 0.14.0 selected for its same-pass wgpu shader path, MIT license, and measured Windows spike results; owner watched the final run and reported no visible stutter. Full evidence is in ADR 0001.
 5. [RESOLVED] Documentation may mention Discord only to describe design inspiration. Product code, identifiers, UI strings, window titles, branding, package or file names, and shipped assets must not use its name, logo, or assets.
@@ -33,17 +33,17 @@ Final evidence: offline `cargo test --workspace` passed with racc-net 32 passed/
 
 25. [RESOLVED — M4b instructions] The supplied docs/goals/M4b.md launcher references docs/goals/COMMON.md, but that shared file is absent from this checkout. The owner authorized proceeding with AGENTS.md and the prompt's explicit acceptance checks as the shared requirements.
 
-26. [M5a] The Windows Graphics Capture fallback required by AGENTS.md is not implemented. Should it be added for output paths where Desktop Duplication cannot initialize, or should capture report an explicit unsupported status until a later milestone? Secure-desktop capture remains separate.
+26. [IMPLEMENTED, HUMAN-PENDING] WGC is an interactive-only fallback for unsupported desktop duplication. Verify real GPU behavior using the release guide.
 27. [M5a] The EDID registry reader is implemented, but the PC #1 metadata probe used connector-path identity for all outputs. Confirm whether connector-only fallback is acceptable when EDID serial data is unavailable, or whether those displays should be marked unstable/unavailable.
 28. [M6] The current helper design targets `WinSta0\Default`; it does not attach to the Winlogon secure desktop. The host must report secure-desktop capture as unavailable unless a separately reviewed implementation is proven.
 29. [M7] Pointer injection currently has virtual-desktop absolute mapping foundations. The prompt requires measuring that against `SetCursorPos` on each monitor and selecting a default; that measurement and alternative backend are not available without an owner-run interactive test.
 30. [RESOLVED — M8 WIRE] Protocol v5 ClipboardUpdate includes origin and a versioned u64 logical clock; golden-vector and malformed-input coverage are recorded with the protocol changes.
 31. [M9] The Mac model and macOS 12.7.6 are owner-reported. Confirm the exact model/year and live OS version before treating ScreenCaptureKit availability or VideoToolbox performance as known.
-32. [M10] The project license remains unselected, and the intended distribution scope is not confirmed. Packaging preparation can continue, but do not publish or claim a distributable release until these choices and signing arrangements are resolved.
+32. [RESOLVED] Private use only on the two Windows PCs and Intel Mac. No publication, signing identity or notarization authorized.
 
 33. [RESOLVED — M6 BEST-JUDGMENT IMPLEMENTATION] A peer IP may make at most 20 accepted TCP connection attempts in each fixed 60-second window. The bounded table retains at most 4,096 peer IPs and fails closed when full. The limit runs before worker creation and whois, includes clients that never send Hello, and is covered by tests. This accommodates the viewer's 5-second reconnect backoff while bounding repeated connection and identity work.
 34. [RESOLVED — M8 PROTOCOL v5] Added `ClipboardSyncControl { enabled }`. ViewerRuntime sends it after a successful handshake and on user toggles; the authenticated host starts or ends its clipboard policy session from this signal. Golden-vector, malformed-value, runtime-loopback, and host forwarding tests cover the control.
-35. [M10 CARGO-DENY POLICY CONFLICT] AGENTS.md requires the OpenH264 BSD-licensed software fallback. `deny.toml` excludes BSD-2-Clause, while the M10 prompt explicitly says to keep cargo-deny policy unchanged. Windows/macOS target checks therefore reject the required `openh264` crates. Which instruction should control: preserve the current allowlist and accept that this gate stays blocked, or authorize a narrowly scoped BSD-2-Clause addition?
+35. [RESOLVED] The owner authorized BSD-2-Clause only for the pinned openh264 and openh264-sys2 packages at 0.9.8. Review before upgrading.
 36. [RESOLVED — OWNER AUTHORIZATION, 2026-10-07] The owner explicitly authorized enabled-session Windows text sync: read local clipboard text up to 512 KiB, send it only to the selected Tailscale peer, and apply received text locally. The implementation starts disabled and enforces the session toggle. Images and files remain out of scope.
 
 

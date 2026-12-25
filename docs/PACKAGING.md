@@ -2,7 +2,7 @@
 
 ## Current release state
 
-The owner selected **private use on two Windows PCs and one Intel Mac**. No public release, upload, signing identity or notarization is authorized. The project license remains undecided. The two pinned 0.9.8 packages `openh264` and `openh264-sys2` have individual BSD-2-Clause exceptions in `deny.toml`. Re-review both on version changes. The general license allowlist is unchanged.
+The owner selected **private use on two Windows PCs and one Intel Mac**. No public release, upload, signing identity or notarization is authorized. No public project license is granted. The two pinned 0.9.8 packages `openh264` and `openh264-sys2` have individual BSD-2-Clause exceptions in `deny.toml`. Re-review both on version changes. The general license allowlist is unchanged.
 
 Run these commands from the same revision on each build host. Use the pinned Rust toolchain, Python 3.10 or newer, Cargo Deny, the Windows MSVC toolchain or native Xcode command-line tools. On a new machine run `cargo fetch --locked` before the offline notice check. Stop on any failed command. Run the full platform check script before accepting a private build. The existing advisory warning flags leave warnings to review manually. With an already populated cache the following checks can run offline on either build host.
 
@@ -90,15 +90,15 @@ The app now uses `tray-icon` 0.24.2 (MIT OR Apache-2.0), with a native Windows/m
 
 Close requests now hide the native window after tray initialization. The app obtains the raw window handle inside iced's UI-thread `window::run` callback and uses Win32 `ShowWindow` or AppKit `NSWindow::orderOut`; tray Open and second-instance requests show and focus the window. If the tray or native operation is unavailable, the app falls back to the taskbar or Dock. The app marks the viewer hidden before invoking the native operation, so the viewer pauses decoding and sends its visibility command while hosting remains in the separate agent.
 
-Saved logical geometry is validated against Windows monitor work areas converted with each monitor's effective DPI or macOS visible frames before the first window opens. If OS enumeration fails, it clamps to a bounded 1280×800 origin fallback. Cross-target compilation and the pure geometry/menu tests pass, but platform runtime behavior remains **HUMAN-PENDING** on both machines. The app now sends hosting enable/disable requests through local IPC; the Windows and macOS handlers currently return `Unavailable` because a safe host lifecycle toggle is not wired, so hosting does not change from that request. Tray icon/menu/tooltip, close/show, single-instance activation, and multi-monitor restore need hardware observation before release.
+Saved logical geometry is validated against Windows monitor work areas converted with each monitor's effective DPI or macOS visible frames before the first window opens. If OS enumeration fails, it clamps to a bounded 1280×800 origin fallback. Cross-target compilation and the pure geometry/menu tests pass, but platform runtime behavior remains **HUMAN-PENDING** on both machines. The app now sends hosting enable/disable requests through local IPC; both host loops acknowledge transitions only after applying the requested state. See [private release acceptance](PRIVATE_RELEASE.md). Tray icon/menu/tooltip, close/show, single-instance activation, and multi-monitor restore need hardware observation before release.
 
-Settings now load from the per-user JSON file, apply sidebar/quality/hosting defaults, persist preference changes and window geometry, and display sanitized recovery notices. Startup geometry validation uses the current OS work areas, with a bounded origin fallback if monitor enumeration fails. The About page embeds the generated dependency notices and project artwork attribution. The project license remains undecided; no `LICENSE` file is present.
+Settings now load from the per-user JSON file, apply sidebar/quality/hosting defaults, persist preference changes and window geometry, and display sanitized recovery notices. Startup geometry validation uses the current OS work areas, with a bounded origin fallback if monitor enumeration fails. The About page embeds the generated dependency notices and project artwork attribution. The source is for private use with no public project license.
 
 ## License notices and license selection
 
 `THIRD_PARTY_LICENSES.md` is generated from the non-development dependency graph of both binaries with `scripts/gen-notices.py`. `--check` fails when a dependency has no recognized SPDX license expression or when `THIRD_PARTY_LICENSES.md` differs from the current resolved dependency graph or `docs/ASSETS.md` artwork provenance. The resolved package inventory and license texts found in the local Cargo source cache are included. See the two version-specific exceptions above.
 
-The source has no chosen project license. `docs/LICENSE_OPTIONS.md` is comparison material, not legal advice. The Noto Emoji raccoon artwork was not used; `docs/ASSETS.md` records the original vector artwork and the blocked Noto verification path.
+No public project license was chosen for the private build. `docs/LICENSE_OPTIONS.md` is comparison material, not legal advice. The Noto Emoji raccoon artwork was not used; `docs/ASSETS.md` records the original vector artwork and the blocked Noto verification path.
 
 ## First-release human checklist
 

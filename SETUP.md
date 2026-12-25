@@ -30,4 +30,4 @@ macOS does not let this script grant Screen Recording or Accessibility access. A
 
 ## Current product limitation
 
-The scripts install the current builds; they do not make unimplemented runtime features work. In particular, the app's Hosting toggle currently reports Unavailable, so use the installed host service for host startup and record whether streaming works. The scripts do not prove cross-machine operation. After setup, run the host/viewer checks in docs/HARDWARE.md and report results.
+Use Settings to turn hosting off or back on after installing the local agent. A missing or stopped agent must be restored locally. Follow [private release acceptance](docs/PRIVATE_RELEASE.md) before relying on a remote session.

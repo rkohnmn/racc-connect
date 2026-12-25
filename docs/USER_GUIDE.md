@@ -2,6 +2,10 @@
 
 This guide describes the intended first-use flow and current human-run package scripts. M10 tray, settings, autostart UI, and window lifecycle code are source-integrated, but native runtime and install behavior are not verified; do not treat an unbuilt package as a supported release.
 
+## Local hosting
+
+Use Settings or the tray to stop or start sharing. The local agent must already be running. Turning hosting off ends active sessions and is remembered for that user. Closing the window leaves hosting alone. See the [private release guide](PRIVATE_RELEASE.md).
+
 ## Install
 
 ### Windows 10
@@ -43,7 +47,7 @@ Text clipboard sync is available through the per-session Clipboard control and s
 
 ## Tray and window behavior
 
-The native tray menu is source-integrated with Open Racc Connect, a Hosting action, and Quit. Left click restores and focuses the window. Closing hides it after tray setup; tray activation and a second launch restore it. Quit closes the app only. The Hosting action is sent through local IPC, but the Windows and macOS handlers currently report `Unavailable` because safe start/stop/rebind is not wired; the requested state does not change. Tray, close/restore, and second-instance behavior have compile and fake-test evidence but still need native Windows/macOS runtime verification.
+The native tray menu is source-integrated with Open Racc Connect, a Hosting action, and Quit. Left click restores and focuses the window. Closing hides it after tray setup; tray activation and a second launch restore it. Quit closes the app only. The Hosting action uses local IPC on both platforms. Wait for the agent to confirm. If the operation times out, check the latest status before retrying. Tray, close/restore, and second-instance behavior have compile and fake-test evidence but still need native Windows/macOS runtime verification.
 
 ## Troubleshooting
 
