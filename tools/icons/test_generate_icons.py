@@ -6,9 +6,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-GENERATOR = Path(__file__).with_name("generate_icons.py")
+GENERATOR = Path(__file__).resolve().with_name("generate_icons.py")
 CHECKED_IN = GENERATOR.parent.parent.parent / "assets" / "icons"
-WORKSPACE_ROOT = CHECKED_IN.parents[2]
+WORKSPACE_ROOT = GENERATOR.parent.parent.parent
 
 
 class IconGeneratorTests(unittest.TestCase):

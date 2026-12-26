@@ -148,6 +148,8 @@ pub struct ViewerSession {
     invalidated_display: Option<DisplayId>,
     pending_display: Option<DisplayId>,
     pending_switch_req: Option<u32>,
+    abandoned_switch_req: Option<u32>,
+    abandoned_switch_display: Option<DisplayId>,
     switch_reset_received: bool,
     next_req_id: u32,
     stream_epoch: Option<u16>,
@@ -183,6 +185,8 @@ impl ViewerSession {
             invalidated_display: None,
             pending_display: None,
             pending_switch_req: None,
+            abandoned_switch_req: None,
+            abandoned_switch_display: None,
             switch_reset_received: false,
             next_req_id: 1,
             stream_epoch: None,
@@ -421,6 +425,7 @@ impl ViewerSession {
             return Vec::new();
         }
         let req_id = self.allocate_req_id();
+        self.clear_abandoned_switch();
         self.pending_display = Some(display);
         self.pending_switch_req = Some(req_id);
         self.switch_deadline_us = Some(now_us.saturating_add(SWITCH_TIMEOUT_US));
@@ -557,11 +562,15 @@ impl ViewerSession {
         let Some(display) = DisplayId::new(reset.display_id) else {
             return Vec::new();
         };
-        if self
+        let expected_display = self
             .pending_display
-            .or(self.selected_display)
-            .is_some_and(|expected| expected != display)
-        {
+            .or_else(|| {
+                (reset.req_id != 0 && self.abandoned_switch_req == Some(reset.req_id))
+                    .then_some(self.abandoned_switch_display)
+                    .flatten()
+            })
+            .or(self.selected_display);
+        if expected_display.is_some_and(|expected| expected != display) {
             return Vec::new();
         }
         if reset.codec != StreamCodec::H264
@@ -579,6 +588,7 @@ impl ViewerSession {
         self.keyframe_reset_at_us = Some(now_us.saturating_add(FIRST_KEYFRAME_RESET_US));
         self.switch_deadline_us = None;
         self.invalidated_display = None;
+        self.clear_abandoned_switch();
         self.pending_display = Some(display);
         self.switch_reset_received = true;
         self.waiting_for_keyframe = true;
@@ -796,6 +806,7 @@ impl ViewerSession {
         self.stream_epoch = None;
         self.pending_display = None;
         self.pending_switch_req = None;
+        self.clear_abandoned_switch();
         self.switch_reset_received = false;
         self.waiting_for_keyframe = true;
         self.require_stream_reset = false;
@@ -876,6 +887,10 @@ impl ViewerSession {
                     )));
                 }
             } else {
+                // Keep the abandoned request so a late matching host reset can still
+                // complete the switch after the viewer restored the previous display.
+                self.abandoned_switch_req = self.pending_switch_req;
+                self.abandoned_switch_display = self.pending_display;
                 self.pending_display = None;
                 self.pending_switch_req = None;
                 self.switch_reset_received = false;
@@ -922,6 +937,7 @@ impl ViewerSession {
         self.stream_epoch = None;
         self.pending_display = None;
         self.pending_switch_req = None;
+        self.clear_abandoned_switch();
         self.switch_reset_received = false;
         self.backoff.reset();
         vec![
@@ -954,8 +970,18 @@ impl ViewerSession {
     fn reset_matches_request(&self, reset: &StreamReset) -> bool {
         match self.pending_switch_req {
             Some(request_id) => reset.req_id == request_id || reset.req_id == 0,
-            None => reset.req_id == 0,
+            None => {
+                reset.req_id == 0
+                    || self
+                        .abandoned_switch_req
+                        .is_some_and(|request_id| reset.req_id == request_id)
+            }
         }
+    }
+
+    fn clear_abandoned_switch(&mut self) {
+        self.abandoned_switch_req = None;
+        self.abandoned_switch_display = None;
     }
 
     fn is_selected_display_invalidation(&self, reset: &StreamReset) -> bool {
@@ -981,10 +1007,16 @@ impl ViewerSession {
             return self.display_is_available(actual);
         }
         let expected = if reset.status == StreamStatus::Ok {
-            self.pending_display.or_else(|| {
-                self.selected_display
-                    .filter(|display| self.display_is_available(*display))
-            })
+            self.pending_display
+                .or_else(|| {
+                    (reset.req_id != 0 && self.abandoned_switch_req == Some(reset.req_id))
+                        .then_some(self.abandoned_switch_display)
+                        .flatten()
+                })
+                .or_else(|| {
+                    self.selected_display
+                        .filter(|display| self.display_is_available(*display))
+                })
         } else {
             self.pending_display
                 .or(self.selected_display)
@@ -1413,6 +1445,19 @@ mod tests {
         );
         assert_eq!(session.phase(), ViewerPhase::Streaming);
         assert_eq!(session.selected_display(), DisplayId::new(1));
+
+        let late = session.on_stream_reset_at(reset(req.req_id, 2, 2), 4_500_000);
+        assert_eq!(late, vec![ViewerAction::ResetDecoder { epoch: 2 }]);
+        let (disposition, actions) = session.on_decoded_frame_at(2, true, 4_500_100);
+        assert_eq!(disposition, VideoDisposition::Replace);
+        assert_eq!(
+            actions,
+            vec![ViewerAction::Event(SessionEvent::DisplaySelected(
+                DisplayId::new(2).expect("display")
+            ))]
+        );
+        assert_eq!(session.selected_display(), DisplayId::new(2));
+        assert_eq!(session.epoch(), Some(2));
 
         let mut busy = ViewerSession::new(hello());
         busy.on_connect_at(100);
