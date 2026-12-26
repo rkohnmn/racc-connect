@@ -841,6 +841,21 @@ fn handle_connection<R: HostRuntimeAdapter, A: PeerAuthorizer>(
         );
         return;
     }
+    // Recheck after the handshake snapshot: a local Remove can land between
+    // authorize() and ViewerAccepted.
+    if !authorized_peer_key.is_empty()
+        && !lock(&shared.authorizer).remains_approved(&authorized_peer_key)
+    {
+        let _ = dispatch_runtime_events(
+            &mut connection,
+            remote_addr,
+            connection_id,
+            vec![HostRuntimeEvent::CloseConnection(connection_id)],
+            &shared.callback,
+        );
+        notify_disconnect(&mut connection, remote_addr, connection_id, &shared);
+        return;
+    }
     let (outbound_sender, outbound_receiver) = mpsc::sync_channel(MAX_OUTBOUND_CONTROL_MESSAGES);
     {
         let mut outbound = lock(&shared.outbound);
@@ -1581,6 +1596,61 @@ mod tests {
         assert!(
             disconnected,
             "removed peer retained an active control connection"
+        );
+        assert!(lock(&runtime).disconnected);
+    }
+
+    #[test]
+    fn handshake_does_not_accept_a_peer_revoked_after_authorize() {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let runtime = Arc::new(Mutex::new(FakeRuntime {
+            order: Arc::clone(&order),
+            disconnected: false,
+        }));
+        let authorizer = Arc::new(Mutex::new(FakeAuthorizer {
+            order,
+            decision: HostPeerAuthorization::Approved {
+                peer_key: "test-node".to_owned(),
+            },
+            // authorize() still returns the stale Approved snapshot; remains_approved
+            // is already false, matching a Remove that landed during Hello.
+            revoked: Arc::new(AtomicBool::new(true)),
+        }));
+        let (event_tx, event_rx) = mpsc::channel();
+        let mut server = HostControlServer::bind_loopback_for_test(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            ControlSettings::default(),
+            Arc::clone(&runtime),
+            authorizer,
+            move |event| {
+                let _ = event_tx.send(event);
+            },
+        )
+        .expect("bind test host");
+        let mut client = racc_net::connect_control(
+            server.local_addr(),
+            BindPolicy::TestOnlyLoopback,
+            ControlSettings {
+                read_timeout: Some(Duration::from_secs(2)),
+                ..ControlSettings::default()
+            },
+        )
+        .expect("connect test viewer");
+        client
+            .send(&ControlMessage::Hello(hello()))
+            .expect("send hello");
+        let closed = matches!(
+            client.recv(),
+            Err(ControlError::Closed | ControlError::Io(_)) | Ok(ControlMessage::Goodbye(_))
+        );
+        assert!(server.stop().is_ok());
+        let accepted = event_rx
+            .try_iter()
+            .any(|event| matches!(event, HostAdapterEvent::ViewerAccepted { .. }));
+        assert!(closed, "revoked handshake kept the control connection");
+        assert!(
+            !accepted,
+            "revoked peer received ViewerAccepted after the handshake"
         );
         assert!(lock(&runtime).disconnected);
     }

@@ -632,9 +632,8 @@ impl HostSession {
             self.epoch = self.epoch.wrapping_add(1);
             return vec![self.reset_action(request.req_id, display_id.get(), StreamStatus::Paused)];
         }
-        if self.video_paused {
-            return vec![self.reset_action(request.req_id, display_id.get(), StreamStatus::Paused)];
-        }
+        // A pause/switch race can deliver SwitchMonitor after PauseVideo. Start the
+        // capture switch anyway so resume does not keep streaming the old display.
         self.begin_operation(display_id, OperationPurpose::Switch(request.req_id), false)
     }
 
@@ -2557,6 +2556,49 @@ mod tests {
         assert!(recovered
             .iter()
             .any(|action| matches!(action, HostAction::Event(SessionEvent::RecoverySucceeded))));
+    }
+
+    #[test]
+    fn switch_while_paused_starts_capture_and_updates_the_selected_display() {
+        let mut host = host();
+        let initial = connect(&mut host);
+        finish_capture(&mut host, initial);
+        host.on_pause();
+        let paused_epoch = host.epoch();
+        let switch_actions = host.on_switch_monitor(SwitchMonitor {
+            req_id: 7,
+            display_id: 2,
+        });
+        let operation = operation_id(&switch_actions);
+        assert!(switch_actions.iter().any(|action| matches!(
+            action,
+            HostAction::Capture(CaptureAction::SwitchDisplay { to, .. })
+                if *to == DisplayId::new(2).expect("display")
+        )));
+        let completed = finish_capture(&mut host, operation);
+        assert_eq!(host.epoch(), paused_epoch.wrapping_add(1));
+        assert_eq!(
+            host.selected_display(),
+            Some(DisplayId::new(2).expect("display"))
+        );
+        assert!(completed.iter().any(|action| matches!(
+            action,
+            HostAction::SendControl(ControlMessage::StreamReset(StreamReset {
+                req_id: 7,
+                display_id: 2,
+                status: StreamStatus::Ok,
+                ..
+            }))
+        )));
+        let resumed = host.on_resume();
+        assert!(resumed.iter().any(|action| matches!(
+            action,
+            HostAction::SendControl(ControlMessage::StreamReset(StreamReset {
+                display_id: 2,
+                status: StreamStatus::Ok,
+                ..
+            }))
+        )));
     }
 
     #[test]
